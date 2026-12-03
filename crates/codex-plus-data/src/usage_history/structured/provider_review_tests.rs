@@ -65,6 +65,43 @@ fn attribute(cache: &mut RequestEvidenceCache, events: &mut [UsageEvent]) -> Val
 }
 
 #[test]
+fn pending_scan_accepts_a_unique_delayed_terminal_without_retries() {
+    let at = Local::now().timestamp_millis() - 600_000;
+    let mut original = event(at);
+    original.last = Some(original.delta);
+    original.terminal_response = Some("response-a".into());
+    let mut proof = request(at - 40_302);
+    proof.final_response_evidence = Some("final-response-v1".into());
+    proof.final_response_id = Some("response-a".into());
+    assert_eq!(at - proof.timestamp_ms, 40_312);
+    let resolve = |event: &UsageEvent| {
+        Ok(event.terminal_response.clone().map(|id| ResolvedTerminal { id, delayed_at: None }))
+    };
+    let scope = AttributionScope { targets: 0..1, gateway_blocked: false, native_blocked: true,
+        paired_only: true, resolve_terminal: Some(&resolve) };
+    let mut retried = proof.clone();
+    retried.attempts = Some(2);
+    retried.auto_retries = Some(1);
+    let mut different = proof.clone();
+    different.final_response_id = Some("other-response".into());
+    let mut competitor = proof.clone();
+    competitor.id = "other-request".into();
+    competitor.relay_id = "other-supplier".into();
+    competitor.usage.as_mut().unwrap().input_tokens = Some(101);
+    for (requests, expected) in [
+        (vec![proof.clone()], Some("request-log-exact")),
+        (vec![retried], None), (vec![different], None), (vec![proof, competitor], None),
+    ] {
+        let mut cache = RequestEvidenceCache { records: requests, ..Default::default() };
+        let mut rows = [original.clone()];
+        cache.attribute_scoped(&mut rows, &mut BTreeMap::new(), &BTreeMap::new(), Some(&scope), None);
+        assert_eq!(rows[0].provider_source.as_deref(), expected);
+        assert_eq!(rows[0].provider, if expected.is_some() { "supplier-a" } else { "" });
+        assert!(rows[0].delta == original.delta && rows[0].total == original.total);
+    }
+}
+
+#[test]
 #[rustfmt::skip]
 fn partial_native_receipt_recovers_only_supplier_from_retained_gateway_proof() -> anyhow::Result<()> {
     use codex_plus_core::request_log::FINAL_RESPONSE_EVIDENCE_V1;

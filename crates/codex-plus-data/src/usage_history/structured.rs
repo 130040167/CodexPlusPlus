@@ -1428,7 +1428,12 @@ impl RequestEvidenceCache {
                         || event.session != request.thread_id
                         || request.final_response_evidence.as_deref() != Some("final-response-v1")
                         || !request.valid_request_counts()
-                        || !live_receipts::within_receipt_window(request, *at, REQUEST_MATCH_WINDOW_MS)
+                        || !live_receipts::within_receipt_window(request, *at, DELAYED_REQUEST_MATCH_WINDOW_MS)
+                        || repeated_response_ids.contains(final_id)
+                        || (request.timestamp_ms.abs_diff(*at) > REQUEST_MATCH_WINDOW_MS as u64
+                            && requests.iter().chain(&self.records).any(|other| {
+                                other.id != request.id && other.final_response_id.as_deref() == Some(final_id)
+                            }))
                         || !event.last.is_some_and(|last| {
                             last.cached_known && last.same_counts(event.delta)
                         })
