@@ -2637,9 +2637,10 @@ fn rescan_consumes_registered_appends_before_sealed_files_and_retracts_only_comp
     fs::OpenOptions::new().append(true).open(&later)?.write_all(b"{")?;
     assert!(!round(&mut scan, &mut store).complete);
     assert_eq!(exact_sessions(&store)?, [FIRST]);
-    // 新来源无法映射到已提交的关联会话，仍须撤回原结论。
+    // 新文件的首行仍在写入，和其他尚未读取的来源一样只收紧新的匹配。
     fs::write(sessions.join("rollout-unknown.jsonl"), b"{")?;
-    assert!(!round(&mut scan, &mut store).complete);
-    assert!(exact_sessions(&store)?.is_empty());
+    let pending = round(&mut scan, &mut store);
+    assert!(!pending.complete && pending.can_classify && scan.paired_only);
+    assert_eq!(exact_sessions(&store)?, [FIRST]);
     Ok(())
 }

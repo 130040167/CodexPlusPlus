@@ -40,7 +40,7 @@ fn completed_historical_sweep_recovers_withdrawn_and_late_supplier_proofs() -> R
     };
     let initial = fixture(1)?;
     fs::write(&log, format!("{}\n", serde_json::to_string(&initial)?))?;
-    let mut worker = Runtime::new(storage, settings);
+    let mut worker = Runtime::new(storage.clone(), settings.clone());
     let inspect = |worker: &mut Runtime| -> Result<Vec<Value>> {
         let state = worker.update_with_request_log(&home, &log);
         assert!(state.storage_error.is_none(), "{:?}", state.storage_error);
@@ -58,6 +58,20 @@ fn completed_historical_sweep_recovers_withdrawn_and_late_supplier_proofs() -> R
     for _ in 0..3 {
         assert_eq!(inspect(&mut worker)?, initial_rows);
     }
+    let growing = home.join("sessions/rollout-growing.jsonl");
+    let header = json!({"type":"session_meta","timestamp":at.to_rfc3339(),
+        "payload":{"id":"00000000-0000-4000-8000-000000000099"}}).to_string();
+    fs::write(&growing, &header[..header.len() / 2])?;
+    for _ in 0..2 {
+        assert_eq!(inspect(&mut worker)?, initial_rows,
+            "an unfinished header withdrew a historical proof");
+    }
+    drop(worker);
+    let mut worker = Runtime::new(storage, settings);
+    assert_eq!(inspect(&mut worker)?, initial_rows,
+        "reopening with a pending header withdrew the proof");
+    fs::write(&growing, format!("{header}\n"))?;
+    assert_eq!(inspect(&mut worker)?, initial_rows);
     worker.evidence.provider_cache.capture_proxy(&[initial.clone()])?;
     fs::write(&log, "")?;
     let coverage = super::super::store::Coverage {

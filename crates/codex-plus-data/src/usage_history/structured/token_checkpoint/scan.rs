@@ -21,6 +21,7 @@ struct WaitingLine {
     stamp: SourceStamp,
     count_gap: bool,
     scoped: bool,
+    uncommitted_first_line: bool,
 }
 
 #[derive(Default)]
@@ -549,6 +550,8 @@ impl Scan {
                                 stamp: reader.state.stamp.unwrap(),
                                 count_gap: reader.has_count_gap(),
                                 scoped: reader.waiting_line_has_committed_scope(),
+                                uncommitted_first_line: reader.state.committed_offset() == 0
+                                    && !reader.replacing && !reader.has_count_gap(),
                             },
                         );
                     }
@@ -689,9 +692,10 @@ impl Scan {
             if line.scoped {
                 covered += 1;
                 rechecking.insert(path.clone());
-            } else {
+            } else if !line.uncommitted_first_line {
                 unscoped_line = true;
             }
+            // 首行尚未提交的文件仍计入 pending，只允许独立回执参与新归属。
         }
         let unknown = self.unknown_count_scope || unscoped_missing || unscoped_line
             || self.active.iter().chain(&self.revisiting).chain(&self.deferred)
