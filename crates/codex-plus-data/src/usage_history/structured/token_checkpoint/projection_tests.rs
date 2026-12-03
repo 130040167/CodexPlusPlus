@@ -4275,6 +4275,44 @@ fn attribution_still_waits_for_count_gaps_in_related_or_unidentified_sources() {
 }
 
 #[test]
+fn new_parent_continuation_retains_a_forks_verified_requests() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let parent = root.join(format!("rollout-{PARENT}.jsonl"));
+    let fork = root.join(format!("rollout-{CHILD}.jsonl"));
+    let continuation = root.join(format!("rollout-{OTHER}.jsonl"));
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let mut store = Store::open(Connection::open_in_memory()?)?;
+    let base = parse(&parent, &[header(PARENT, 0), count(1, 1, 1, true)], cutoff);
+    let prepared = store.prepare(new_source(&parent, &base), cutoff, BTreeMap::new(), 1 << 20)?;
+    store.publish(prepared)?;
+    for (path, owner) in [(&fork, CHILD), (&continuation, PARENT)] {
+        let mut meta = header(owner, 2);
+        meta["payload"]["model_provider"] = json!("custom");
+        meta["payload"]["history_base"] = json!({"thread_id":PARENT,
+            "end_ordinal_exclusive":2,"end_byte_offset":base.offset});
+        let state = parse(path, &[meta, count(3, 3, 2, true)], cutoff);
+        let prepared = store.prepare(new_source(path, &state), cutoff, BTreeMap::new(), 1 << 20)?;
+        store.publish(prepared)?;
+        if owner == CHILD {
+            store.record_coverage(Coverage {pending_sources: 0, issues: 0, maintenance_blocked: false}, false)?;
+            assert!(store.reclassify_session(CHILD, 1 << 20, &BTreeSet::new(), |events, _| {
+                assert_eq!(events.len(), 1);
+                events[0].provider = "verified-relay".into();
+                events[0].provider_source = Some("request-log-exact".into());
+                Ok(())
+            })?.is_some());
+        }
+    }
+    let fork_event = read(&mut store.db, i64::MIN, i64::MAX).1.into_iter()
+        .find(|event| event.session == CHILD).unwrap();
+    assert_eq!(fork_event.provider, "verified-relay");
+    assert_eq!(fork_event.provider_source.as_deref(), Some("request-log-exact"));
+    assert_eq!(fork_event.delta.total_tokens, 110);
+    Ok(())
+}
+
+#[test]
 fn new_continuation_keeps_unaffected_supplier_inference() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;

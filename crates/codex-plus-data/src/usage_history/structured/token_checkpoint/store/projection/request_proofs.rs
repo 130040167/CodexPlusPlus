@@ -10,9 +10,7 @@ pub(super) fn retain(
 ) -> Result<HashMap<[u8; 32], EventClassification>> {
     let mut sessions = BTreeMap::<String, Vec<usize>>::new();
     for (i, event) in events.iter().enumerate() {
-        if continued_session.is_none_or(|session| event.session == session) {
-            sessions.entry(event.session.clone()).or_default().push(i);
-        }
+        sessions.entry(event.session.clone()).or_default().push(i);
     }
     let mut bounds = db.prepare_cached(
         "SELECT min(timestamp_ms), max(timestamp_ms) FROM token_resolved INDEXED BY token_classified_time
@@ -71,8 +69,14 @@ pub(super) fn retain(
             if native != events[i] || receipt != receipts.get(&id).map(|counter| counter.0) {
                 changes.extend([at, next_at]);
             } else if let Some(origin) = origin
-                && matches!(proof.provider_source.as_deref(),
-                    Some("request-log-exact" | "request-log-recovered-supplier-only" | "session-context-inferred" | "model-namespace"))
+                // 新续接会重投影整个关联分量。其他会话仅沿用经逐条核对的请求证明。
+                && match proof.provider_source.as_deref() {
+                    Some("request-log-exact" | "request-log-recovered-supplier-only") => true,
+                    Some("session-context-inferred" | "model-namespace") => {
+                        continued_session.is_none_or(|owner| owner == session)
+                    }
+                    _ => false,
+                }
                 && !proof.count_uncertain
                 && !collisions.contains(&native.original_id)
             {
