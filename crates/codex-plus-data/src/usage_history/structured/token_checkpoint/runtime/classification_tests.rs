@@ -119,6 +119,97 @@ fn completed_historical_sweep_recovers_withdrawn_and_late_supplier_proofs() -> R
 }
 
 #[test]
+fn historical_partial_terminal_preserves_independently_verified_exact_usage() -> Result<()> {
+    use crate::usage_history::structured::{UsageEvent, VerifiedAttribution};
+    use std::collections::HashMap;
+
+    let root = tempfile::tempdir()?;
+    let source_dir = root.path().join("home/sessions");
+    fs::create_dir_all(&source_dir)?;
+    let codex_home = fs::canonicalize(source_dir.parent().unwrap())?;
+    let settings = root.path().join("settings.json");
+    let log = root.path().join("requests.jsonl");
+    let storage = root.path().join("history");
+    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+    fs::write(&log, "")?;
+
+    let at = Local::now() - TimeDelta::days(4);
+    let cutoff = at.date_naive() - Days::new(1);
+    let session = "00000000-0000-4000-8000-000000000017";
+    let model = "group/gpt-fixture";
+    let stamp = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let usage = json!({"input_tokens":100,"cached_input_tokens":20,"output_tokens":10,
+        "reasoning_output_tokens":3,"total_tokens":110});
+    let mut receipt_total = usage.clone();
+    receipt_total.as_object_mut().unwrap().remove("cached_input_tokens");
+    let rows = [
+        json!({"type":"session_meta","timestamp":stamp,
+            "payload":{"id":session,"model_provider":"custom"}}),
+        json!({"type":"turn_context","timestamp":stamp,
+            "payload":{"turn_id":"turn","model":model}}),
+        json!({"type":"token_usage_record","timestamp":stamp,
+            "payload":{"thread_id":session,"turn_id":"turn","response_id":"response-a",
+                "usage":usage,"thread_token_usage":receipt_total}}),
+        json!({"type":"event_msg","timestamp":stamp,"payload":{
+            "type":"token_count","info":{"last_token_usage":usage,"total_token_usage":usage}}}),
+    ];
+    fs::write(source_dir.join(format!("rollout-{session}.jsonl")),
+        rows.iter().map(|row| format!("{row}\n")).collect::<String>())?;
+    let request: RequestEvidence = serde_json::from_value(json!({
+        "id":"request-a","threadId":session,"model":model,"upstreamModel":"gpt-fixture-final",
+        "relayId":"supplier-a","success":true,"state":"success","statusCode":200,
+        "timestampMs":at.timestamp_millis()-10,"startedAtMs":at.timestamp_millis()-100,
+        "attempts":1,"autoRetries":0,"finalResponseEvidence":"final-response-v1",
+        "finalResponseId":"response-a","usage":{"inputTokens":100,"cachedTokens":20,"outputTokens":10}
+    }))?;
+
+    let read_committed = |worker: &mut Runtime| -> Result<UsageEvent> {
+        let mut rows = Vec::new();
+        Store::read_committed(&mut worker.store.as_mut().unwrap().db, i64::MIN, i64::MAX, |event| {
+            rows.push(event);
+            Ok(())
+        })?;
+        assert_eq!(rows.len(), 1);
+        Ok(rows.pop().unwrap())
+    };
+    let mut worker = Runtime::new(storage.clone(), settings.clone());
+    assert!(worker.evidence.load_evidence(&codex_home, cutoff, &log).1);
+    let mut state = worker.initial_state();
+    assert!(worker.refresh(&codex_home, cutoff, 64 << 20, &mut state)?);
+    let original = read_committed(&mut worker)?;
+    let native = original.native_response_id.as_ref().unwrap();
+    assert_eq!(&*native.id, "response-a");
+    assert!(!native.full_counts);
+    assert!(original.delta.cached_known);
+    assert!(original.provider_source.is_none());
+    worker.evidence.provider_cache.capture_proxy(std::slice::from_ref(&request))?;
+    worker.evidence.provider_cache.save(&HashMap::from([(original.id, VerifiedAttribution {
+        key: request.keys().into_iter().find(|key| key.model.is_empty()).unwrap(),
+        at: at.timestamp_millis(), request, rejected: false, version: 1,
+    })]), &BTreeMap::new())?;
+    drop(worker);
+
+    for _ in 0..2 {
+        let mut worker = Runtime::new(storage.clone(), settings.clone());
+        assert!(worker.evidence.load_evidence(&codex_home, cutoff, &log).1);
+        let mut state = worker.initial_state();
+        assert!(worker.refresh(&codex_home, cutoff, 64 << 20, &mut state)?);
+        worker.scan.paired_only = true;
+        worker.classify_retained(&codex_home, cutoff, MAX_RETAINED_BYTES, &log, &mut state)?;
+        assert!(worker.historical_queue.is_empty());
+        let mut classified = read_committed(&mut worker)?;
+        assert_eq!(classified.provider, "supplier-a");
+        assert_eq!(classified.provider_source.as_deref(), Some("request-log-exact"));
+        assert_eq!(classified.model, "gpt-fixture-final");
+        classified.provider.clone_from(&original.provider);
+        classified.model.clone_from(&original.model);
+        classified.provider_source = None;
+        assert!(classified == original);
+    }
+    Ok(())
+}
+
+#[test]
 fn limited_historical_sweep_rechecks_when_full_scope_returns() -> Result<()> {
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
