@@ -680,13 +680,17 @@ mod tests {
                 std::fs::write(&path, text.as_bytes())?;
             }
             let mut state = FileState::default();
+            let mut complete = false;
             for round in 0..8 {
                 let mut budget = Budget::new(std::iter::empty());
+                budget.read_left = 4 << 20;
                 if state.read_with_budget(&path, cutoff, &mut budget)? {
                     assert!(round >= 3);
+                    complete = true;
                     break;
                 }
             }
+            assert!(complete);
             assert_eq!(state.events.len(), 2);
             assert!(state.events[0].terminal_response.as_deref() == Some(big.as_str()));
             assert!(state.events[1].terminal_response.is_none());

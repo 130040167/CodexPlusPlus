@@ -6,7 +6,7 @@ use crate::usage_history::structured::token_checkpoint::{
 };
 use crate::usage_history::structured::{
     AttributionScope, ClassificationEvidence, ContextConflicts, DELAYED_REQUEST_MATCH_WINDOW_MS,
-    FileState, Index, MAX_ACTIVITY, Query, RequestSessionAliases, SessionModelObservation,
+    FileState, Index, Query, RequestSessionAliases, SessionModelObservation,
     ResolvedTerminal, Snapshot, UsageEvent, native_endpoints, ordered_scope_ids, segments, terminal_receipts,
     unknown_model, unknown_provider, usage_provider,
 };
@@ -1414,7 +1414,7 @@ impl Store {
         index.collision_families.extend(collisions.keys().copied());
         index.apply_collision_ids();
         let mut snapshot = Snapshot::default();
-        index.select_observations(cutoff, &mut snapshot, &mut BTreeMap::new(), usize::MAX);
+        index.select_observations(cutoff, &mut snapshot, &mut BTreeMap::new());
         index.resolve_counts(&mut snapshot);
         let linear = linear_candidate
             && terminal_receipts::wholly_accounted_in_batch(&state.events, &snapshot.events);
@@ -2629,7 +2629,7 @@ impl Store {
         historical: Option<&Historical>,
     ) -> Result<(Value, Option<ArchiveKey>)> {
         let bounds = request["startAt"].as_i64().zip(request["endAt"].as_i64());
-        let activity_page = request["activityPage"].as_u64().unwrap_or(1).clamp(1, 24) as usize;
+        let activity_page = request["activityPage"].as_u64().unwrap_or(1).max(1);
         let include_trend = request["includeTrend"] == true;
         let include_fingerprints = request["includeFingerprints"] != false;
         let (current_revision, cutoff): (i64, String) = read.query_row(
@@ -2915,7 +2915,7 @@ impl Store {
         read: &Connection,
         query: &Query,
         bounds: Option<(i64, i64)>,
-        page: usize,
+        page: u64,
         unchanged: bool,
         result: &mut Value,
     ) -> Result<()> {
@@ -2933,12 +2933,11 @@ impl Store {
                 AND copy.day >= (SELECT precise_from FROM token_revision)
             )";
         let args = params![start, end, from, to, query.session_id];
-        let total: usize =
+        let total: i64 =
             read.query_row(&format!("SELECT count(*) {filter}"), args, |row| row.get(0))?;
-        let visible = total.min(MAX_ACTIVITY);
-        let offset = (page - 1) * PAGE_SIZE;
+        let offset = (page - 1).saturating_mul(PAGE_SIZE as u64);
         let mut records = Vec::<Value>::new();
-        if !unchanged && offset < visible {
+        if !unchanged && offset < total as u64 {
             let mut statement = read.prepare_cached(&format!(
                 "SELECT a.payload {filter} ORDER BY a.timestamp_ms, a.call_id, a.session_id LIMIT ?6 OFFSET ?7"
             ))?;
@@ -2949,21 +2948,20 @@ impl Store {
                 to,
                 query.session_id,
                 PAGE_SIZE,
-                total - visible + offset
+                offset as i64
             ])?;
             while let Some(row) = rows.next()? {
                 records.push(serde_json::from_slice(row.get_ref(0)?.as_blob()?)?);
             }
         }
-        let truncated = total > MAX_ACTIVITY
-            || read.query_row(
-                "SELECT EXISTS (SELECT 1 FROM token_sources WHERE activity_truncated)",
-                [],
-                |row| row.get::<_, bool>(0),
-            )?;
+        let truncated: bool = read.query_row(
+            "SELECT EXISTS (SELECT 1 FROM token_sources WHERE activity_truncated)",
+            [],
+            |row| row.get(0),
+        )?;
         result["activityRecords"] = json!(records);
         result["activityPagination"] = json!({
-            "page":page,"pages":visible.div_ceil(PAGE_SIZE).max(1),"total":visible,"unchanged":unchanged,
+            "page":page,"pages":(total as u64).div_ceil(PAGE_SIZE as u64).max(1),"total":total,"unchanged":unchanged,
         });
         result["activityTruncated"] = json!(truncated);
         result["activityComplete"] = json!(result["complete"] == true && !truncated);

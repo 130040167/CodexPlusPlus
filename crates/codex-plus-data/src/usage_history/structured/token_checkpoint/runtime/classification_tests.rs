@@ -910,7 +910,7 @@ fn unrelated_legacy_prefix_allows_first_request_log_proof_during_normal_update()
         let mut rows = format!("{meta}\n{turn}\n{count}\n");
         if session == sessions[0] {
             let padding = format!("{{\"type\":\"ignored\",\"payload\":\"{}\"}}\n", "x".repeat(65_536));
-            rows.push_str(&padding.repeat(145));
+            rows.push_str(&padding.repeat(385));
         }
         fs::write(home.join(format!("sessions/rollout-{session}.jsonl")), rows)?;
         let proof = json!({"id":format!("proof-{session}"),"threadId":session,"model":"gpt-fixture",

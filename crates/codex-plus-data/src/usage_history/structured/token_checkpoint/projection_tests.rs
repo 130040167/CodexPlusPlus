@@ -1162,7 +1162,7 @@ fn legacy_identity_prefix_scan_commits_live_growth_while_an_archive_is_unverifie
     let mut z = zstd::Encoder::new(fs::File::create(&archive)?, 1)?;
     writeln!(z, "{}", header(OTHER, 0))?;
     writeln!(z, "{}", count(1, 1, 1, true))?;
-    for i in 2..165 {
+    for i in 2..685 {
         writeln!(z, "{}", json!({"type":"response_item","ordinal":i,
             "payload":{"type":"message","content":padding}}))?;
     }
@@ -2354,7 +2354,7 @@ fn context_only_fork_reconciles_within_budget_until_it_affects_parent_counts() -
     index.files.insert(parent_path.clone(), parent);
     index.files.insert(child_path.clone(), child);
     let mut reference = Snapshot::default();
-    index.select_observations(cutoff, &mut reference, &mut BTreeMap::new(), usize::MAX);
+    index.select_observations(cutoff, &mut reference, &mut BTreeMap::new());
     index.resolve_counts(&mut reference);
     let parent = &index.files[&parent_path];
     let child = &index.files[&child_path];
@@ -2645,6 +2645,7 @@ fn oversized_non_usage_lines_preserve_physical_prefix_across_batches() {
         );
         assert_eq!(checkpoint.rollout_out_of_order, pending);
         assert_eq!(checkpoint.issues, 0);
+        assert!(!checkpoint.activity_truncated);
 
         let mut child_header = header(CHILD, ordinal + 1);
         child_header["payload"]["history_base"] = json!({"thread_id":PHYSICAL_PREFIX,

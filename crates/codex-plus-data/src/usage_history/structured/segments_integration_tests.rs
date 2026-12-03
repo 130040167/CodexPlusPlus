@@ -279,12 +279,12 @@ fn local_segments_irrelevant_huge_body_does_not_damage_usage() {
     let (file, state) = fixture.read_large_line(&body);
     assert_eq!(state.issues, 0);
     assert!(!state.invalid_counts);
-    assert!(state.activity_truncated);
+    assert!(!state.activity_truncated);
     assert_eq!(state.events.len(), 1);
     fixture.index.files.insert(file, state);
     let snapshot = fixture.snapshot();
     assert_segment_totals(&snapshot, 1, 100);
-    assert_eq!(segment_response(&snapshot)["activityComplete"], false);
+    assert_eq!(segment_response(&snapshot)["activityComplete"], true);
 }
 
 #[test]

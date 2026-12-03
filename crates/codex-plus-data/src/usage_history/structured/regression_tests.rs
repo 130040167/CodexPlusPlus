@@ -323,8 +323,8 @@ fn cold_scan_reads_recently_changed_rollout_before_historical_backlog() {
         "type":"response_item",
         "payload":{"type":"message","text":"a".repeat(128 * 1024)}
     });
-    // 一个旧来源就可耗尽整轮 4 MiB 读取配额。
-    fixture.write_segment("rollout-a.jsonl", vec![tool_free_row; 40]);
+    // 一个旧来源就可耗尽整轮读取配额。
+    fixture.write_segment("rollout-a.jsonl", vec![tool_free_row; 136]);
     fixture.write_segment(
         "rollout-z.jsonl",
         vec![

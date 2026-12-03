@@ -430,7 +430,6 @@ impl Replay {
             NaiveDate::MIN,
             &mut snapshot,
             &mut BTreeMap::new(),
-            usize::MAX,
         );
         self.index.resolve_counts(&mut snapshot);
         terminal_receipts::project(&self.index, &mut snapshot);
@@ -1013,7 +1012,7 @@ mod tests {
         let compressed = archived.join("rollout-copy.jsonl.zst");
         let unrelated = archived.join("rollout-newer.jsonl");
         let body = json!({"type":"response_item","payload":{"type":"message","output":"a".repeat(256 * 1024)}});
-        let old = session_log(SESSION, day, &format!("{body}\n").repeat(17));
+        let old = session_log(SESSION, day, &format!("{body}\n").repeat(65));
         fs::write(&original, &old).unwrap();
         fs::write(
             &compressed,

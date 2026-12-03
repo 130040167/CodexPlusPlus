@@ -20,7 +20,7 @@ fn start_archive(
         "{{\"type\":\"ignored\",\"payload\":\"{}\"}}\n",
         "x".repeat(65536)
     );
-    for _ in 0..320 {
+    for _ in 0..768 {
         writer.write_all(padding.as_bytes())?;
     }
     writer.finish()?;
@@ -234,7 +234,7 @@ fn legacy_prefix_attribution_follows_only_the_linked_sessions() -> anyhow::Resul
             "payload":{"thread_id":owner,"turn_id":"tail","response_id":long_id,
             "usage":counts,"thread_token_usage":counts}});
         let tools_only = case == "tools-only";
-        let mut content = format!("{meta}\n{context}\n{}", padding.repeat(145));
+        let mut content = format!("{meta}\n{context}\n{}", padding.repeat(385));
         if tools_only {
             let tool = json!({"type":"response_item","timestamp":"2026-01-02T12:03:00Z",
                 "payload":{"type":"function_call","name":"exec_command","call_id":"large",
@@ -332,7 +332,7 @@ fn legacy_prefix_attribution_follows_only_the_linked_sessions() -> anyhow::Resul
                 sessions.join("rollout-new.jsonl")
             };
             // 新来源的会话头位于首批数据之后，扫描器尚不能断言其归属范围。
-            fs::write(path, format!("{}{}", padding.repeat(145), rollout(SECOND)))?;
+            fs::write(path, format!("{}{}", padding.repeat(385), rollout(SECOND)))?;
         }
         let mut scan = Scan::default();
         let report = scan.round(&mut store, &root, cutoff, &names, LIMIT);
@@ -353,7 +353,7 @@ fn legacy_prefix_attribution_follows_only_the_linked_sessions() -> anyhow::Resul
         }
         if case == "replaced-during-probe" {
             fs::rename(&source, root.join("old.jsonl"))?;
-            fs::write(&source, format!("{}{}", padding.repeat(145), rollout(SECOND)))?;
+            fs::write(&source, format!("{}{}", padding.repeat(385), rollout(SECOND)))?;
             let report = scan.round(&mut store, &root, cutoff, &names, LIMIT);
             assert!(!report.complete);
             assert!(exact_sessions(&mut store)?.is_empty());
@@ -413,7 +413,7 @@ fn recent_session_rechecks_linked_archive_without_live_growth() -> anyhow::Resul
         "{{\"type\":\"ignored\",\"payload\":\"{}\"}}\n",
         "x".repeat(65_536)
     );
-    for (path, session, count) in [(&linked, FIRST, 0), (&unrelated, SECOND, 144)] {
+    for (path, session, count) in [(&linked, FIRST, 0), (&unrelated, SECOND, 384)] {
         let mut file = fs::File::create(path)?;
         zstd::stream::copy_encode(
             format!("{}{}", rollout(session), padding.repeat(count)).as_bytes(),
@@ -471,7 +471,7 @@ fn growing_session_prioritizes_linked_prefixes_and_keeps_other_history_moving() 
     fs::create_dir(&sessions)?;
     let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
     let paths: Vec<_> = (0..5).map(|n| sessions.join(format!("rollout-fixture-{n}.jsonl"))).collect();
-    let padding = format!("{{\"type\":\"ignored\",\"payload\":\"{}\"}}\n", "x".repeat(65536)).repeat(65);
+    let padding = format!("{{\"type\":\"ignored\",\"payload\":\"{}\"}}\n", "x".repeat(65536)).repeat(257);
     for (i, path) in paths.iter().enumerate() {
         let session = match i {
             0 | 1 => FIRST.to_owned(),

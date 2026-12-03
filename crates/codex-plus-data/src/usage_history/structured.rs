@@ -27,10 +27,10 @@ mod token_checkpoint;
 mod tool_receipts;
 
 const RETENTION_DAYS: i64 = 365;
-const MAX_ACTIVITY: usize = 12_000;
-const MAX_EVENTS: usize = 100_000;
-// 单行保护与文件大小无关；所有文件均可增量读取。巨大正文不传入渲染进程。
-const MAX_LINE: usize = 1024 * 1024;
+const MAX_ACTIVITY: usize = 64_000;
+const MAX_EVENTS: usize = 500_000;
+const MAX_LINE: usize = 8 * 1024 * 1024;
+const LEGACY_LINE_LIMIT: usize = 1024 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const REQUEST_MATCH_WINDOW_MS: i64 = 30_000;
@@ -3346,7 +3346,6 @@ impl Index {
         cutoff: NaiveDate,
         snapshot: &mut Snapshot,
         current_aliases: &mut BTreeMap<String, String>,
-        event_limit: usize,
     ) {
         let mut seen = HashMap::new();
         let mut tools = BTreeMap::new();
@@ -3403,10 +3402,6 @@ impl Index {
                         previous.merge_duplicate_context(event, &self.provider_names);
                     }
                     continue;
-                }
-                if snapshot.events.len() == event_limit {
-                    snapshot.issues += 1;
-                    break;
                 }
                 let cursor = snapshot
                     .cursors
@@ -3853,7 +3848,7 @@ impl Index {
             }
         };
         self.apply_collision_ids();
-        self.select_observations(cutoff, &mut snapshot, &mut current_aliases, MAX_EVENTS);
+        self.select_observations(cutoff, &mut snapshot, &mut current_aliases);
         let seen = self.resolve_counts(&mut snapshot);
         let scan_complete = snapshot.errors == 0 && snapshot.issues == 0;
         let count_conflicts_available = self.native_evidence.observe_count_conflicts(
@@ -4023,10 +4018,6 @@ impl Index {
                 .cmp(&b.call.timestamp)
                 .then(a.id.cmp(&b.id))
         });
-        if snapshot.tools.len() > MAX_ACTIVITY {
-            snapshot.activity_truncated = true;
-            snapshot.tools.drain(..snapshot.tools.len() - MAX_ACTIVITY);
-        }
         snapshot.ready = true;
         snapshot.updated_at = Local::now().timestamp_millis();
         snapshot.elapsed_ms = started.elapsed().as_millis();
@@ -4242,43 +4233,11 @@ impl FileState {
                     budget.charge_read(length as usize);
                     continue;
                 }
-                if let Some(spool) = &mut self.oversized
-                    && spool.complete
+                if (self.pending.last() == Some(&b'\n')
+                    || self.oversized.as_ref().is_some_and(|spool| spool.complete))
+                    && !self.accept_pending_line(path, compressed, cutoff, budget, &mut meter)?
                 {
-                    let physical_bytes = spool.bytes;
-                    let skill_output = |id: &str| {
-                        self.exec_polls.contains_key(id) || self.calls.get(id).is_some_and(|call| {
-                            call.payload["arguments"]["skillNames"].as_array().is_some_and(|names| !names.is_empty())
-                        })
-                    };
-                    match spool.finish(path, self.offset, stamp.2, &self.session, &self.turn, skill_output)? {
-                        oversized::Projected::Line(line) => {
-                            if budget.event_blocked(self, &line) {
-                                return Ok(false);
-                            }
-                            // 投影已经只剩计量字段，直接消费并保留原始字节范围。
-                            self.accept_record(&line, cutoff, physical_bytes);
-                            meter.refresh(self, index_budget::CURSOR_BYTES);
-                        }
-                        oversized::Projected::Skipped {
-                            affects_usage,
-                            ordinal,
-                        } => {
-                            self.issues += usize::from(affects_usage);
-                            self.activity_truncated |= !affects_usage;
-                            self.observe_rollout_position(if affects_usage {
-                                None
-                            } else {
-                                ordinal
-                            });
-                        }
-                    }
-                    self.oversized = None;
-                }
-                if self.pending.last() == Some(&b'\n') {
-                    if !self.accept_pending_line(cutoff, budget, &mut meter) {
-                        return Ok(false);
-                    }
+                    return Ok(false);
                 }
                 if !budget.can_read(self) {
                     return Ok(false);
@@ -4289,10 +4248,10 @@ impl FileState {
                         spool.complete = true;
                         continue;
                     }
-                    if compressed && !self.pending.is_empty() {
-                        if !self.accept_pending_line(cutoff, budget, &mut meter) {
-                            return Ok(false);
-                        }
+                    if compressed && !self.pending.is_empty()
+                        && !self.accept_pending_line(path, compressed, cutoff, budget, &mut meter)?
+                    {
+                        return Ok(false);
                     }
                     if compressed && self.skipping {
                         self.skipping = false;
@@ -4318,8 +4277,13 @@ impl FileState {
                     spool.extend(part)?;
                 } else if !self.skipping {
                     if self.pending.len() + part.len() <= MAX_LINE {
-                        if !self.pending.try_extend(part) {
-                            return Ok(false);
+                        if !budget.can_buffer(self, self.pending.len() + part.len())
+                            || !self.pending.try_extend(part)
+                        {
+                            let mut spool = oversized::Spool::new(&self.pending, compressed)?;
+                            spool.extend(part)?;
+                            self.pending.clear();
+                            self.oversized = Some(spool);
                         }
                     } else {
                         let (affects_usage, ordinal, may_meter) = oversized::inspect(&self.pending);
@@ -4334,9 +4298,10 @@ impl FileState {
                             spool.extend(part)?;
                             self.oversized = Some(spool);
                         } else {
-                            self.issues += usize::from(affects_usage);
-                            self.activity_truncated |= !affects_usage;
-                            self.pending_response = None;
+                            if affects_usage {
+                                self.issues += 1;
+                                self.pending_response = None;
+                            }
                             self.skipped_ordinal = if affects_usage { None } else { ordinal };
                             self.skipping = true;
                         }
@@ -4423,32 +4388,66 @@ impl FileState {
 
     fn accept_pending_line(
         &mut self,
+        path: &Path,
+        compressed: bool,
         cutoff: NaiveDate,
         budget: &index_budget::Budget,
         meter: &mut index_budget::Meter,
-    ) -> bool {
-        let accepted = budget.accept_line(self);
-        let skip_for_memory = !accepted && budget.can_skip_activity_line(self);
-        if !accepted && !skip_for_memory {
-            if !budget.line_exceeds_budget(self) {
-                return false;
+    ) -> io::Result<bool> {
+        if self.oversized.is_none() && !budget.accept_line(self, &self.pending) {
+            if budget.event_blocked(self, &self.pending) {
+                return Ok(false);
             }
-            // 即使空索引也无法容纳的行不能无限重试；标记不完整并继续后续记录。
-            self.pending_response = None;
+            if self.pending.len() <= index_budget::LINE_OVERHEAD {
+                if !budget.can_skip_activity_line(self, &self.pending) {
+                    return Ok(false);
+                }
+                let line = std::mem::take(&mut self.pending);
+                self.skip_activity = true;
+                self.accept(&line, cutoff);
+                meter.refresh(self, index_budget::CURSOR_BYTES);
+                return Ok(true);
+            }
+            self.oversized = Some(oversized::Spool::new(&self.pending, compressed)?);
             self.pending.clear();
-            self.issues += 1;
+            meter.refresh(self, index_budget::CURSOR_BYTES);
+        }
+        if let Some(spool) = &mut self.oversized {
+            let physical_bytes = spool.bytes;
+            let skill_output = |id: &str| {
+                self.exec_polls.contains_key(id)
+                    || self.calls.get(id).is_some_and(|call| {
+                        call.payload["arguments"]["skillNames"]
+                            .as_array().is_some_and(|names| !names.is_empty())
+                    })
+            };
+            let identity = self.stamp.unwrap().2;
+            match spool.finish(path, self.offset, identity, &self.session, &self.turn, skill_output)? {
+                oversized::Projected::Line(line) => {
+                    let accepted = budget.accept_line(self, &line);
+                    if accepted || budget.can_skip_activity_line(self, &line) {
+                        self.skip_activity = !accepted || !budget.can_accept_activity(self);
+                        self.accept_record(&line, cutoff, physical_bytes, true);
+                    } else if budget.event_blocked(self, &line) || !budget.line_exceeds_budget(self, &line) {
+                        return Ok(false);
+                    } else {
+                        self.pending_response = None;
+                        self.issues += 1;
+                    }
+                }
+                oversized::Projected::Skipped { affects_usage, ordinal } => {
+                    self.issues += usize::from(affects_usage);
+                    self.observe_rollout_position(if affects_usage { None } else { ordinal });
+                }
+            }
+            self.oversized = None;
         } else {
             let line = std::mem::take(&mut self.pending);
-            self.skip_activity = skip_for_memory || !budget.can_accept_activity(self);
+            self.skip_activity = !budget.can_accept_activity(self);
             self.accept(&line, cutoff);
-            if line.capacity() < 256 * 1024 {
-                self.pending = line;
-                self.pending.clear();
-            }
         }
-        self.skipping = false;
         meter.refresh(self, index_budget::CURSOR_BYTES);
-        true
+        Ok(true)
     }
 
     fn committed_offset(&self) -> u64 {
@@ -4472,10 +4471,10 @@ impl FileState {
     }
 
     fn accept(&mut self, line: &[u8], cutoff: NaiveDate) {
-        self.accept_record(line, cutoff, line.len() as u64);
+        self.accept_record(line, cutoff, line.len() as u64, false);
     }
 
-    fn accept_record(&mut self, line: &[u8], cutoff: NaiveDate, line_bytes: u64) {
+    fn accept_record(&mut self, line: &[u8], cutoff: NaiveDate, line_bytes: u64, projected: bool) {
         if self.identity_conflict {
             return;
         }
@@ -4574,18 +4573,10 @@ impl FileState {
                 }
                 self.record_token_day(date);
                 if date >= cutoff {
-                    if self.events.len() >= MAX_EVENTS {
-                        self.issues += 1;
-                    } else {
-                        receipt.rollout_position = ordinal.map(|ordinal| {
-                            (
-                                ordinal,
-                                self.offset.saturating_sub(line_bytes),
-                                self.offset,
-                            )
-                        });
-                        self.events.push(receipt);
-                    }
+                    receipt.rollout_position = ordinal.map(|ordinal| {
+                        (ordinal, self.offset.saturating_sub(line_bytes), self.offset)
+                    });
+                    self.events.push(receipt);
                 }
             }
             return;
@@ -4601,7 +4592,7 @@ impl FileState {
         }
         // 忽略消息/推理正文，而不是把多 MB 的文本分配成 Value。
         if envelope.kind == "response_item" {
-            if self.identity_probe.is_some() && line_bytes <= MAX_LINE as u64 {
+            if self.identity_probe.is_some() && line_bytes <= LEGACY_LINE_LIMIT as u64 {
                 return;
             }
             let Ok(item) =
@@ -4694,7 +4685,7 @@ impl FileState {
             self.issues += 1;
             return;
         };
-        if line_bytes > MAX_LINE as u64 && let Some(found) = &mut self.identity_probe {
+        if line_bytes > LEGACY_LINE_LIMIT as u64 && let Some(found) = &mut self.identity_probe {
             let kind = payload["type"].as_str().unwrap_or("");
             *found |= matches!(envelope.kind, "session_meta" | "turn_context")
                 || envelope.kind == "event_msg" && (kind.starts_with("thread_settings")
@@ -4905,7 +4896,7 @@ impl FileState {
         }
         if envelope.kind == "response_item" && date >= cutoff {
             if !inherited {
-                self.accept_tool(payload, timestamp, date, line_bytes > MAX_LINE as u64);
+                self.accept_tool(payload, timestamp, date, projected);
             }
             return;
         }
@@ -4952,10 +4943,6 @@ impl FileState {
             if let Some(position) = rollout_position {
                 self.expired_count = Some((position, total));
             }
-            return;
-        }
-        if self.events.len() >= MAX_EVENTS {
-            self.issues += 1;
             return;
         }
         let (owner, model, model_unavailable, turn, provider, role) = if inherited {
@@ -5207,10 +5194,6 @@ impl FileState {
             let date = DateTime::parse_from_rfc3339(&call.timestamp)
                 .map(|time| time.with_timezone(&Local).date_naive())
                 .unwrap_or(date);
-            if self.tools.len() >= MAX_ACTIVITY {
-                self.tools.remove(0);
-                self.issues += 1;
-            }
             self.tools.push(ToolRecord {
                 id,
                 call,

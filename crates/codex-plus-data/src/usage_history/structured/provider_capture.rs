@@ -5,8 +5,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::mpsc;
 
 const INTERVAL: Duration = Duration::from_secs(10);
-const ID_WINDOW: i64 = 16_384;
-const ROW_LIMIT: usize = 512;
+const ID_WINDOW: i64 = 131_072;
+const ROW_LIMIT: usize = 4_096;
 const LOCK_DIAGNOSTIC_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct ProviderCollector {
@@ -383,7 +383,7 @@ impl Collector {
                 [position],
                 |row| row.get(0),
             )?;
-            // 数字 ID 大缺口直接跳到首个真实行；每轮仍至多覆盖 16384 个主键。
+            // 数字 ID 大缺口直接跳到首个真实行，每轮扫描一个主键窗口。
             let upper = high.min(first.saturating_add(ID_WINDOW - 1));
             let mut checkpoint = upper;
             let mut last_target = position;

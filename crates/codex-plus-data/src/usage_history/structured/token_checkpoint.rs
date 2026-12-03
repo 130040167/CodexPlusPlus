@@ -217,8 +217,13 @@ struct Checkpoint {
     large_tools_checked: bool,
 }
 
-fn recheck_prefix(offset: u64, identity_prefix: Option<u64>, large_tools_checked: bool, activity_truncated: bool) -> u64 {
-    if !large_tools_checked && activity_truncated && offset > super::MAX_LINE as u64 {
+fn recheck_prefix(
+    offset: u64,
+    identity_prefix: Option<u64>,
+    large_tools_checked: bool,
+    activity_truncated: bool,
+) -> u64 {
+    if !large_tools_checked && activity_truncated && offset > super::LEGACY_LINE_LIMIT as u64 {
         offset
     } else {
         identity_prefix.unwrap_or(offset)
@@ -291,9 +296,14 @@ impl Checkpoint {
 
     fn restore(self, offset: u64) -> FileState {
         let recheck_large_meter = !self.large_meter_checked
-            && offset > super::MAX_LINE as u64
+            && offset > super::LEGACY_LINE_LIMIT as u64
             && self.issues > self.malformed_token_counts;
-        let prefix = recheck_prefix(offset, self.legacy_identity_prefix, self.large_tools_checked, self.activity_truncated);
+        let prefix = recheck_prefix(
+            offset,
+            self.legacy_identity_prefix,
+            self.large_tools_checked,
+            self.activity_truncated,
+        );
         FileState {
             stamp: self.stamp,
             offset,

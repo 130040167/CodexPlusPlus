@@ -334,7 +334,7 @@ fn new_live_source_is_discovered_during_archive_backlog() -> anyhow::Result<()> 
     let mut compressed = zstd::stream::write::Encoder::new(fs::File::create(&archive)?, 1)?;
     compressed.write_all(rollout(FIRST).as_bytes())?;
     let filler = format!("{{\"type\":\"ignored\",\"payload\":\"{}\"}}\n", "x".repeat(65536));
-    for _ in 0..384 {
+    for _ in 0..640 {
         compressed.write_all(filler.as_bytes())?;
     }
     compressed.finish()?;
@@ -394,7 +394,7 @@ fn growing_live_source_refreshes_during_cold_archive_prefix_and_suffix() -> anyh
         "{{\"type\":\"ignored\",\"payload\":\"{}\"}}\n",
         "x".repeat(65536)
     );
-    for _ in 0..384 {
+    for _ in 0..1536 {
         compressed.write_all(filler.as_bytes())?;
     }
     compressed.finish()?.set_modified(stamp)?;
@@ -432,7 +432,13 @@ fn growing_live_source_refreshes_during_cold_archive_prefix_and_suffix() -> anyh
             }}})
         )?;
         let report = scan.round(&mut store, &root, cutoff, &names, 32 << 20);
-        assert!(!report.complete && report.errors.is_empty() && report.issues == 0);
+        assert!(
+            !report.complete && report.errors.is_empty() && report.issues == 0,
+            "delta={delta}, complete={}, issues={}, errors={:?}",
+            report.complete,
+            report.issues,
+            report.errors
+        );
         assert_eq!(
             store.checkpoint(&live)?.unwrap().1.offset,
             file.metadata()?.len()
@@ -1351,7 +1357,7 @@ fn missing_known_source_only_blocks_its_component_during_archive_replay() -> any
     let archive = rollout(FIRST) + &format!(
         "{{\"type\":\"ignored\",\"payload\":\"{}\"}}\n",
         "a".repeat(16384)
-    ).repeat(400);
+    ).repeat(1400);
     fs::write(&old, rollout(FIRST))?;
     fs::write(&archived, zstd::stream::encode_all(archive.as_bytes(), 1)?)?;
     fs::write(sessions.join("rollout-current.jsonl"), rollout(SECOND))?;
@@ -1427,7 +1433,7 @@ fn retirement_checks_unknown_and_replaced_archives_after_discovery() {
             "{{\"type\":\"ignored\",\"payload\":\"{}\"}}\n",
             "z".repeat(16384)
         )
-        .repeat(400);
+        .repeat(1400);
     let bytes = zstd::stream::encode_all(large.as_bytes(), 1).unwrap();
     let ongoing = archives.join("rollout-unread.jsonl.zst");
     fs::write(&ongoing, &bytes).unwrap();
@@ -1484,7 +1490,7 @@ fn formerly_empty_queue_rediscovers_late_archive_before_retiring_its_old_source(
         "{{\"type\":\"ignored\",\"payload\":\"{}\"}}\n",
         "x".repeat(16384)
     )
-    .repeat(440);
+    .repeat(1440);
     let running = archives.join("rollout-running.jsonl.zst");
     let active = rollout(SECOND) + &padding;
     fs::write(&running, zstd::stream::encode_all(active.as_bytes(), 1)?)?;
@@ -1989,7 +1995,7 @@ fn tool_detail_reads_large_lines_in_plain_and_archived_sources() -> anyhow::Resu
         for (id, input) in [("mixed", "{}"), ("long-input", arguments.as_str())] {
             if id == "long-input" {
                 let padding = format!("{{\"type\":\"ignored\",\"payload\":\"{}\"}}\n", "x".repeat(65536));
-                source.push_str(&padding.repeat(65));
+                source.push_str(&padding.repeat(257));
             }
             let mut append = |payload| {
                 source.push_str(&json!({"type":"response_item", "timestamp":at.to_rfc3339(), "payload":payload}).to_string());
@@ -2044,8 +2050,9 @@ fn tool_detail_reads_large_lines_in_plain_and_archived_sources() -> anyhow::Resu
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&original[0].1)?["provider"], "recorded-relay");
         store.db.execute("DELETE FROM execution_observations WHERE end-position>1048576", [])?;
         store.db.execute("UPDATE token_sources SET activity_truncated=1,checkpoint=CAST(
-            json_set(json_remove(CAST(checkpoint AS TEXT),'$.large_tools_checked'),
+            json_set(CAST(checkpoint AS TEXT), '$.large_tools_checked', json('true'),
                 '$.activity_truncated', json('true')) AS BLOB)", [])?;
+        store.db.pragma_update(None, "user_version", 0)?;
         drop(store);
         let mut store = Store::open(Connection::open(&db_path)?)?;
         if !archived {
@@ -2077,7 +2084,11 @@ fn tool_detail_reads_large_lines_in_plain_and_archived_sources() -> anyhow::Resu
         assert!(result["detail"]["input"]["value"].as_str() == Some(large.as_str()));
         assert!(result["detail"]["output"][1].as_str() == Some(large.as_str()));
         assert_eq!(result["detail"]["output"][2], "tail");
-        assert_eq!(store.checkpoint(&path)?.unwrap().1.legacy_identity_prefix, 0);
+        let (_, checkpoint) = store.checkpoint(&path)?.unwrap();
+        assert_eq!(checkpoint.legacy_identity_prefix, 0);
+        assert!(!checkpoint.activity_truncated);
+        let truncated: bool = store.db.query_row("SELECT activity_truncated FROM token_sources", [], |r| r.get(0))?;
+        assert!(!truncated);
     }
     Ok(())
 }
@@ -2323,6 +2334,55 @@ fn activity_checkpoint_restarts_polls_and_publishes_only_committed_receipts() {
     assert_eq!(count, 0);
     assert_eq!(expired["activityRecords"], json!([]));
     assert_eq!(expired["days"], after["days"]);
+}
+
+#[test]
+fn activity_pagination_preserves_records_past_page_24_after_reopen() -> anyhow::Result<()> {
+    use crate::usage_history::Query;
+    use std::io::{BufWriter, Write};
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let sessions = root.join("sessions");
+    fs::create_dir(&sessions)?;
+    let db = root.join("tokens.sqlite");
+    let mut source = BufWriter::new(fs::File::create(sessions.join("rollout-01.jsonl"))?);
+    source.write_all(rollout(FIRST).as_bytes())?;
+    for n in 0..12_289 {
+        let id = format!("call-{n:05}");
+        for payload in [
+            json!({"type":"function_call","call_id":id,"name":"mcp__fixture__lookup","arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":id,"output":"ok"}),
+        ] {
+            writeln!(source, "{}", json!({"type":"response_item",
+                "timestamp":"2026-01-02T12:02:00Z","payload":payload}))?;
+        }
+    }
+    source.flush()?;
+    drop(source);
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let names = BTreeMap::new();
+    let mut scan = Scan::default();
+    let mut store = Store::open(Connection::open(&db)?)?;
+    let report = scan.round(&mut store, &root, cutoff, &names, 32 << 20);
+    assert!(report.complete, "{:?}", report.errors);
+    drop(store);
+
+    let mut reopened = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    for (page, expected) in [(25, Some("call-12288")), (26, None), (u64::MAX, None)] {
+        let request = json!({"activityPage":page,"includeActivity":true,"includeFingerprints":false});
+        let query = Query::parse(&request, cutoff).unwrap();
+        let result = Store::read_response(&mut reopened, &query, &request, None, &names)?;
+        assert_eq!(result["activityPagination"], json!({
+            "page":page,"pages":25,"total":12289,"unchanged":false
+        }));
+        assert_eq!(result["activityTruncated"], false);
+        let rows = result["activityRecords"].as_array().unwrap();
+        assert_eq!(rows.len(), usize::from(expected.is_some()));
+        assert_eq!(rows.first().and_then(|row| row["call"]["call_id"].as_str()), expected);
+        assert_eq!(result["days"][0]["usage"]["totalTokens"], 110);
+    }
+    Ok(())
 }
 
 #[test]
