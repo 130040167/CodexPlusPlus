@@ -299,19 +299,27 @@ impl Runtime {
         if !self.historical_loaded {
             self.historical_queue = store.historical_sessions(recent_since)?.into();
             self.historical_loaded = true;
+            store.classification_rechecks.clear();
         } else {
+            let mut rechecks = std::mem::take(&mut store.classification_rechecks);
             self.historical_queue.retain(|(session, _)| {
-                !active.contains(session) && !store.classification_rechecks.contains(session)
+                if active.contains(session) {
+                    return false;
+                }
+                // 保留本轮游标，到达最旧一页后再从头核对期间发生的变化。
+                if let Some(changed) = rechecks.take(session) {
+                    store.classification_rechecks.insert(changed);
+                }
+                true
             });
-            for session in &store.classification_rechecks {
-                if !active.contains(session)
-                    && let Some(at) = store.classification_before(session, recent_since)?
+            for session in rechecks {
+                if !active.contains(&session)
+                    && let Some(at) = store.classification_before(&session, recent_since)?
                 {
-                    self.historical_queue.push_back((session.clone(), at));
+                    self.historical_queue.push_back((session, at));
                 }
             }
         }
-        store.classification_rechecks.clear();
         let slots = sessions.len() + usize::from(!self.historical_queue.is_empty());
         if slots == 0 {
             return Ok(());

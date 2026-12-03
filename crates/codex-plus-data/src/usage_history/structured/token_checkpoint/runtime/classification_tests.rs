@@ -4,6 +4,50 @@ use rusqlite::params;
 use std::fmt::Write;
 
 #[test]
+fn repeated_historical_rechecks_reach_older_pages() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let sessions = root.path().join("sessions");
+    fs::create_dir(&sessions)?;
+    let home = root.path().canonicalize()?;
+    let settings = home.join("settings.json");
+    fs::write(&settings, r#"{"usageHistoryEnabled":true}"#)?;
+    let log = home.join("requests.jsonl");
+    let session = "00000000-0000-4000-8000-000000000081";
+    let at = Local::now() - TimeDelta::days(4);
+    let cutoff = at.date_naive() - Days::new(1);
+    let mut events = format!("{}\n{}\n",
+        json!({"type":"session_meta","timestamp":at.to_rfc3339(),"payload":{"id":session,"model_provider":"custom"}}),
+        json!({"type":"turn_context","timestamp":at.to_rfc3339(),"payload":{"model":"fixture","turn_id":"turn"}}));
+    let mut requests = String::new();
+    for n in 1..=6 {
+        let when = at + TimeDelta::hours(n);
+        let counts = |k: i64| json!({"input_tokens":100_i64*k,"cached_input_tokens":20_i64*k,"output_tokens":10_i64*k});
+        writeln!(events, "{}", json!({"type":"event_msg","timestamp":when.to_rfc3339(),"payload":{"type":"token_count",
+            "info":{"last_token_usage":counts(1),"total_token_usage":counts(n)}}}))?;
+        writeln!(requests, "{}", json!({"id":format!("request-{n}"),"threadId":session,"model":"fixture",
+            "upstreamModel":"fixture","relayId":"verified-relay","success":true,"state":"success","statusCode":200,
+            "timestampMs":when.timestamp_millis(),"startedAtMs":when.timestamp_millis()-100,
+            "attempts":1,"autoRetries":0,"usage":{"inputTokens":100,"cachedTokens":20,"outputTokens":10}}))?;
+    }
+    fs::write(sessions.join(format!("rollout-{session}.jsonl")), events)?;
+    fs::write(&log, requests)?;
+    let mut worker = Runtime::new(home.join("history"),settings);
+    assert!(worker.evidence.load_evidence(&home, cutoff, &log).1);
+    let mut state = worker.initial_state();
+    assert!(worker.refresh(&home, cutoff, 64 << 20, &mut state)?);
+    for _ in 0..8 {
+        worker.store.as_mut().unwrap().classification_rechecks.insert(session.into());
+        // Each first page can admit one complete observation despite the small budget.
+        worker.classify_retained(&home, cutoff, 1, &log, &mut state)?;
+    }
+    let verified: usize = worker.store.as_ref().unwrap().db.query_row(
+        "SELECT count(*) FROM token_resolved WHERE json_extract(CAST(payload AS TEXT),'$.provider_source')='request-log-exact'",
+        [], |r| r.get(0))?;
+    assert_eq!(verified, 6);
+    Ok(())
+}
+
+#[test]
 fn completed_historical_sweep_recovers_withdrawn_and_late_supplier_proofs() -> Result<()> {
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
