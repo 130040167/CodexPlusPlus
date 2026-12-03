@@ -1400,6 +1400,99 @@ fn missing_known_source_only_blocks_its_component_during_archive_replay() -> any
 }
 
 #[test]
+fn missing_indexed_rollouts_keep_usage_while_tools_are_backfilled() -> anyhow::Result<()> {
+    const THIRD: &str = "00000000-0000-4000-8000-000000000003";
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let sessions = root.join("sessions");
+    let archives = root.join("archived_sessions");
+    fs::create_dir(&sessions)?;
+    fs::create_dir(&archives)?;
+    let duplicate = sessions.join(format!("rollout-{FIRST}.jsonl"));
+    let unique = sessions.join(format!("rollout-{SECOND}.jsonl"));
+    let archive = archives.join(format!("rollout-{FIRST}.jsonl.zst"));
+    let tools = archives.join(format!("rollout-{THIRD}.jsonl.zst"));
+    let output = format!("{{\"type\":\"ignored\",\"payload\":\"{}\"}}\n", "x".repeat(64 << 10));
+    let sqlite = root.join("sqlite");
+    fs::create_dir(&sqlite)?;
+    let primary = Connection::open(sqlite.join("codex-dev.db"))?;
+    let native = Connection::open(root.join("state_5.sqlite"))?;
+    for (catalog, id) in [(&primary, FIRST), (&native, SECOND)] {
+        catalog.execute("CREATE TABLE threads(id TEXT PRIMARY KEY)", [])?;
+        catalog.execute("INSERT INTO threads VALUES (?1)", [id])?;
+    }
+    fs::write(&duplicate, rollout(FIRST))?;
+    fs::write(&unique, rollout(SECOND))?;
+    for (path, content) in [(&archive, rollout(FIRST)), (&tools, rollout(THIRD) + &output.repeat(600))] {
+        fs::write(path, zstd::stream::encode_all(content.as_bytes(), 1)?)?;
+    }
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let names = BTreeMap::new();
+    let db = dir.path().join("usage.sqlite");
+    let mut store = Store::open(Connection::open(&db)?)?;
+    let mut scan = Scan::default();
+    let limit = 1 << 25;
+    assert!((0..16).any(|_| scan.round(&mut store, &root, cutoff, &names, limit).complete));
+    for session in [FIRST, SECOND, THIRD] {
+        assert!(store.reclassify_session(session, limit, &BTreeSet::new(), |events, _| {
+            for event in events {
+                event.provider = "fixture-relay".into();
+                event.provider_source = Some("request-log-exact".into());
+            }
+            Ok(())
+        })?.is_some());
+    }
+    let read = |store: &mut Store| -> anyhow::Result<Vec<_>> {
+        let mut events = Vec::new();
+        Store::read_committed(&mut store.db, i64::MIN, i64::MAX, |event| {
+            events.push(event);
+            Ok(())
+        })?;
+        Ok(events)
+    };
+    let before = read(&mut store)?;
+    assert_eq!(before.len(), 3);
+    store.db.execute(
+        "UPDATE token_sources SET activity_truncated=1, checkpoint=CAST(json_set(checkpoint,
+         '$.activity_truncated',json('true')) AS BLOB) WHERE revision=?",
+        [store.checkpoint(&tools)?.unwrap().0],
+    )?;
+    store.db.pragma_update(None, "user_version", 0)?;
+    fs::rename(&duplicate, root.join("saved-duplicate.jsonl"))?;
+    fs::rename(&unique, root.join("saved-unique.jsonl"))?;
+
+    drop(store);
+    let mut store = Store::open(Connection::open(&db)?)?;
+    let mut scan = Scan::default();
+    let first = scan.round(&mut store, &root, cutoff, &names, limit);
+    assert!(first.can_classify && first.errors.is_empty() && !first.complete);
+    assert!(read(&mut store)? == before, "a pending tool scan dropped published evidence");
+    assert!(store.checkpoint(&duplicate)?.is_none(), "the indexed archive covers the old path");
+    assert!(store.checkpoint(&unique)?.is_some(), "the only copy of a count must remain");
+    let mut checked = false;
+    store.reclassify_session(SECOND, limit, &BTreeSet::new(), |events, _| {
+        checked = true;
+        for event in events {
+            event.provider = "fixture-relay".into();
+            event.provider_source = Some("request-log-exact".into());
+        }
+        Ok(())
+    })?;
+    assert!(checked, "stored evidence must remain usable");
+    assert!((0..16).any(|_| scan.round(&mut store, &root, cutoff, &names, limit).complete));
+    drop(store);
+    let mut store = Store::open(Connection::open(&db)?)?;
+    assert!(read(&mut store)? == before);
+
+    // An explicit native deletion still retires the missing source.
+    native.execute("DELETE FROM threads WHERE id=?1", [SECOND])?;
+    assert!(Scan::default().round(&mut store, &root, cutoff, &names, limit).complete);
+    assert!(store.checkpoint(&unique)?.is_none());
+    assert!(read(&mut store)?.iter().all(|event| event.session != SECOND));
+    Ok(())
+}
+
+#[test]
 fn retirement_checks_unknown_and_replaced_archives_after_discovery() {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();

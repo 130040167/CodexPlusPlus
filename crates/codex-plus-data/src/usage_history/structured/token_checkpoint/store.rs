@@ -1,4 +1,5 @@
 use super::{Checkpoint, Counter, FileState, Observation, UsageEvent};
+use crate::usage_history::structured::segments::rollout_id;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -623,27 +624,80 @@ impl Store {
     }
 
     pub(super) fn missing_sources(
-        &self,
+        &mut self,
+        home: &Path,
         discovered: &[PathBuf],
         limit: usize,
     ) -> Result<(VecDeque<(PathBuf, i64)>, bool)> {
         let present: HashSet<_> = discovered.iter().map(PathBuf::as_path).collect();
         self.remove_missing_copies(&present)?;
-        let mut statement = self
-            .db
-            .prepare("SELECT source, revision FROM token_sources ORDER BY id")?;
-        let mut rows = statement.query([])?;
         let mut missing = VecDeque::new();
-        while let Some(row) = rows.next()? {
-            let source = decode_path(row.get(0)?)?;
-            if !present.contains(source.as_path()) {
-                if missing.len() == limit {
-                    return Ok((missing, true));
+        let mut retained = Vec::new();
+        let mut more = false;
+        {
+            let mut statement = self.db.prepare("SELECT source, revision FROM token_sources ORDER BY id")?;
+            let mut rows = statement.query([])?;
+            let mut native = None;
+            while let Some(row) = rows.next()? {
+                let source = decode_path(row.get(0)?)?;
+                if present.contains(source.as_path()) {
+                    continue;
                 }
-                missing.push_back((source, row.get(1)?));
+                let revision = row.get(1)?;
+                if let Some(rollout) = rollout_id(&source)
+                    && self.checkpoint(&source)?.is_some_and(|(_, state)| {
+                        !state.session.is_empty() && !state.resume_pending && !state.skipping
+                            && !state.identity_conflict && !state.invalid_counts && state.issues == 0
+                            && (state.legacy_identity_prefix == 0 || state.legacy_tools_only)
+                    })
+                {
+                    if native.is_none() {
+                        native = Some(native_catalogs(home)?);
+                    }
+                    let id = rollout.to_string();
+                    let mut exists = false;
+                    for catalog in native.as_ref().unwrap() {
+                        if catalog.prepare_cached("SELECT 1 FROM threads WHERE id=?")?
+                            .exists([&id])?
+                        {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if exists {
+                        retained.push((source, revision, rollout));
+                        continue;
+                    }
+                }
+                if missing.len() == limit {
+                    more = true;
+                    break;
+                }
+                missing.push_back((source, revision));
             }
         }
-        Ok((missing, false))
+        if retained.is_empty() {
+            return Ok((missing, more));
+        }
+        let mut candidates: BTreeMap<_, Vec<&Path>> = retained.iter()
+            .map(|&(_, _, rollout)| (rollout, Vec::new()))
+            .collect();
+        for path in discovered {
+            if let Some(rollout) = rollout_id(path)
+                && let Some(copies) = candidates.get_mut(&rollout)
+            {
+                copies.push(path);
+            }
+        }
+        for (source, revision, rollout) in retained {
+            // 原生会话仍存在时保留已提交的观测，只清理有完整副本的缺失路径。
+            for candidate in &candidates[&rollout] {
+                if self.retire_indexed_copy(&source, revision, candidate)? {
+                    break;
+                }
+            }
+        }
+        Ok((missing, more))
     }
 
     pub(super) fn prioritize_queue(
@@ -904,4 +958,20 @@ impl Store {
         }
         Ok(observations)
     }
+}
+
+fn native_catalogs(home: &Path) -> Result<Vec<Connection>> {
+    let mut catalogs = Vec::new();
+    for path in codex_plus_core::codex_sqlite::codex_session_db_paths_from_home(home) {
+        if !path.try_exists()? {
+            continue;
+        }
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='threads'")?
+            .exists([])?
+        {
+            catalogs.push(db);
+        }
+    }
+    Ok(catalogs)
 }

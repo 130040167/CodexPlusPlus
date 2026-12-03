@@ -77,6 +77,13 @@ impl Scan {
             || self.waiting_for_newline.values().any(|line| !line.scoped)
     }
 
+    fn queued_counts_verified(&self) -> bool {
+        self.remaining.iter().all(|path| {
+            self.sealed_queue.contains(path)
+                || self.legacy_prefixes.get(path).is_some_and(|&(_, counts)| !counts)
+        })
+    }
+
     pub(super) fn maintain(&mut self, store: &mut Store, cutoff: NaiveDate) -> anyhow::Result<()> {
         let now = chrono::Local::now().timestamp_millis();
         store.expire_execution_locators(now, RECLAIM_BATCH)?;
@@ -122,7 +129,7 @@ impl Scan {
         let mut finish_appends = false;
         let backlogged = !self.remaining.is_empty();
         let recheck_missing = !self.missing.is_empty()
-            && self.remaining.len() == self.sealed_queue.len()
+            && self.queued_counts_verified()
             && !self.retirement_blocked();
         let mut current_inventory = false;
         let sessions_dir = home.join("sessions");
@@ -141,7 +148,7 @@ impl Scan {
             self.discovered = paths.iter().cloned().collect();
             self.unknown_count_scope = self.issues != 0;
             if self.issues == 0 {
-                match store.missing_sources(&paths, SOURCES_PER_ROUND) {
+                match store.missing_sources(home, &paths, SOURCES_PER_ROUND) {
                     Ok((missing, more)) => {
                         self.missing = missing;
                         self.more_missing = more;
@@ -336,7 +343,7 @@ impl Scan {
                     let retire_first = current_inventory
                         && !blocked_retirement
                         && !self.missing.is_empty()
-                        && self.remaining.len() == self.sealed_queue.len()
+                        && self.queued_counts_verified()
                         && self.comparing.is_none()
                         && verify_later.is_empty();
                     let live_path = if revisit {
