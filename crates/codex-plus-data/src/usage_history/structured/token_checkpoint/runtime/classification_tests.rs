@@ -199,7 +199,7 @@ fn historical_partial_terminal_preserves_independently_verified_exact_usage() ->
     worker.evidence.provider_cache.capture_proxy(std::slice::from_ref(&request))?;
     worker.evidence.provider_cache.save(&HashMap::from([(original.id, VerifiedAttribution {
         key: request.keys().into_iter().find(|key| key.model.is_empty()).unwrap(),
-        at: at.timestamp_millis(), request, rejected: false, version: 1,
+        at: at.timestamp_millis(), request, rejected: false, identity_conflict: false, version: 1,
     })]), &BTreeMap::new())?;
     drop(worker);
 

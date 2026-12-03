@@ -75,7 +75,7 @@ fn pending_scan_accepts_a_unique_delayed_terminal_without_retries() {
     proof.final_response_id = Some("response-a".into());
     assert_eq!(at - proof.timestamp_ms, 40_312);
     let resolve = |event: &UsageEvent| {
-        Ok(event.terminal_response.clone().map(|id| ResolvedTerminal { id, delayed_at: None }))
+        Ok(event.terminal_response.clone().map(|id| ResolvedTerminal { id, delayed_at: None, exact_observation: None }))
     };
     let scope = AttributionScope { targets: 0..1, gateway_blocked: false, native_blocked: true,
         paired_only: true, resolve_terminal: Some(&resolve) };
@@ -99,6 +99,68 @@ fn pending_scan_accepts_a_unique_delayed_terminal_without_retries() {
         assert_eq!(rows[0].provider, if expected.is_some() { "supplier-a" } else { "" });
         assert!(rows[0].delta == original.delta && rows[0].total == original.total);
     }
+}
+
+#[test]
+fn rejected_delayed_counter_requires_its_own_live_receipt_to_recover() -> anyhow::Result<()> {
+    let at = Local::now().timestamp_millis() - 600_000;
+    let cutoff = Local::now().date_naive() - Days::days(1);
+    let mut original = event(at);
+    original.last = Some(original.delta);
+    let mut request = request(at - 40_302);
+    request.final_response_evidence = Some("final-response-v1".into());
+    request.final_response_id = Some("response-a".into());
+    let terminal_id = [9; 32];
+    for case in ["valid", "consumed", "different-response", "withdrawn", "no-live-receipt", "conflict", "partial"] {
+        let dir = tempfile::tempdir()?;
+        let mut disk = provider_cache::ProviderCache::default();
+        disk.open(dir.path(), cutoff)?;
+        if case != "no-live-receipt" {
+            disk.capture_proxy(std::slice::from_ref(&request))?;
+        }
+        if case == "withdrawn" {
+            let mut changed = request.clone();
+            changed.relay_id = "other-supplier".into();
+            disk.capture_proxy(&[changed])?;
+        }
+        let mut cache = RequestEvidenceCache::default();
+        cache.records.push(request.clone());
+        attribute(&mut cache, &mut [original.clone()]);
+        let mut saved = cache.verified[&original.id].clone();
+        saved.rejected = true;
+        let mut terminal = saved.clone();
+        terminal.rejected = false;
+        terminal.at = at - 40_312;
+        cache.verified.insert(original.id, saved);
+        cache.verified.insert(terminal_id, terminal.clone());
+        if case == "consumed" { cache.verified.insert([8; 32], terminal); }
+        if case == "conflict" {
+            let mut conflict = original.clone();
+            conflict.context_conflicts.turn = true;
+            attribute(&mut cache, &mut [conflict]);
+        }
+        disk.save(&cache.verified, &BTreeMap::new())?;
+        let mut cache = RequestEvidenceCache::default();
+        cache.restore_verified(disk.load_verified(cutoff)?);
+        let resolve = |_: &UsageEvent| Ok(Some(ResolvedTerminal {
+            id: (if case == "different-response" { "other-response" } else { "response-a" }).into(),
+            delayed_at: None, exact_observation: (case != "partial").then_some(terminal_id),
+        }));
+        let scope = AttributionScope { targets: 0..1, gateway_blocked: false, native_blocked: true,
+            paired_only: true, resolve_terminal: Some(&resolve) };
+        let mut rows = [original.clone()];
+        cache.replay_window = Some((at - 600_000, at + 600_000));
+        cache.supplement_captured_scoped(&rows, &BTreeMap::new(), &disk, Some(&scope));
+        cache.attribute_with_cache_scoped(&mut rows, &mut BTreeMap::new(), &BTreeMap::new(), &disk, Some(&scope));
+        let recovered = case == "valid";
+        assert_eq!(rows[0].provider_source.as_deref(), recovered.then_some("request-log-exact"), "{case}");
+        assert_eq!(rows[0].provider, if recovered { "supplier-a" } else { "" }, "{case}");
+        assert_eq!(rows[0].delta, original.delta);
+        assert_eq!(rows[0].total, original.total);
+        disk.save(&cache.verified, &BTreeMap::new())?;
+        assert_eq!(disk.load_verified(cutoff)?.into_iter().find(|(id, _)| id == &original.id).unwrap().1.rejected, !recovered, "{case}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -251,7 +313,7 @@ fn scoped_namespace_does_not_override_request_context_or_conflicts() -> anyhow::
     routed.final_response_id = Some("response-b".into());
     cache.records.push(routed.clone());
     let resolve = |event: &UsageEvent| {
-        Ok(event.terminal_response.clone().map(|id| ResolvedTerminal { id, delayed_at: None }))
+        Ok(event.terminal_response.clone().map(|id| ResolvedTerminal { id, delayed_at: None, exact_observation: None }))
     };
     let scope = AttributionScope {
         targets: 0..1,
@@ -314,7 +376,7 @@ fn scoped_supplier_resolves_terminal_once_per_event() -> anyhow::Result<()> {
     let lookups = std::cell::Cell::new(0);
     let resolve = |_: &UsageEvent| {
         lookups.set(lookups.get() + 1);
-        Ok(Some(ResolvedTerminal { id: Box::from("response-2047"), delayed_at: None }))
+        Ok(Some(ResolvedTerminal { id: Box::from("response-2047"), delayed_at: None, exact_observation: None }))
     };
     let scope = AttributionScope {
         targets: 0..1,
@@ -359,7 +421,7 @@ fn scoped_supplier_identity_does_not_require_cache_accounting() -> anyhow::Resul
     let mut events = [event(at)];
     let original_counts = events[0].delta;
     let resolve = |event: &UsageEvent| {
-        Ok(event.terminal_response.clone().map(|id| ResolvedTerminal { id, delayed_at: None }))
+        Ok(event.terminal_response.clone().map(|id| ResolvedTerminal { id, delayed_at: None, exact_observation: None }))
     };
     let scope = AttributionScope {
         targets: 0..1,
@@ -960,6 +1022,7 @@ fn rotated_legacy_verified_zero_is_reused_only_by_its_original_event() {
         at,
         request: legacy.clone(),
         rejected: false,
+        identity_conflict: false,
         version: 1,
     };
     disk.capture_proxy(std::slice::from_ref(&legacy)).unwrap();

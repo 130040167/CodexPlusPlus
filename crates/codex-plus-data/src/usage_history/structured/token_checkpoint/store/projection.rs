@@ -1916,7 +1916,8 @@ impl Store {
         }
         let resolve_terminal = |event: &UsageEvent| -> Result<Option<ResolvedTerminal>> {
             if let Some(terminal) = &event.terminal_response {
-                return Ok(Some(ResolvedTerminal { id: terminal.clone(), delayed_at: None }));
+                return Ok(Some(ResolvedTerminal { id: terminal.clone(), delayed_at: None,
+                    exact_observation: event.total.cached_known.then_some(event.original_id) }));
             }
             let Some(last) = event.last else {
                 return Ok(None);
@@ -1998,6 +1999,10 @@ impl Store {
             Ok(if paired {
                 receipt.terminal_response.map(|id| ResolvedTerminal {
                     id,
+                    exact_observation: (event.total.cached_known && event.total == receipt.total
+                        && event.delta == receipt.delta && last == received_last
+                        && !receipt.context_conflicts.any() && !receipt.count_uncertain
+                        && !receipt.count_incomplete && !receipt.count_pending).then_some(receipt.original_id),
                     delayed_at: (at.saturating_sub(received_at) > DELAYED_REQUEST_MATCH_WINDOW_MS)
                         .then_some(received_at),
                 })

@@ -49,6 +49,7 @@ struct AttributionScope<'a> {
 struct ResolvedTerminal {
     id: Box<str>,
     delayed_at: Option<i64>,
+    exact_observation: Option<[u8; 32]>,
 }
 
 fn observed_file_identity(path: &Path, metadata: &fs::Metadata) -> io::Result<(u64, u64)> {
@@ -441,6 +442,8 @@ pub(super) struct VerifiedAttribution {
     at: i64,
     request: RequestEvidence,
     rejected: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    identity_conflict: bool,
     #[serde(default, skip_serializing_if = "is_legacy_request_proof")]
     version: u8,
 }
@@ -477,6 +480,7 @@ impl RequestEvidenceCache {
             if let Some(previous) = self.verified.get_mut(&id) {
                 if *previous != saved {
                     previous.rejected = true;
+                    previous.identity_conflict = true;
                 }
             } else {
                 self.verified.insert(id, saved);
@@ -487,6 +491,7 @@ impl RequestEvidenceCache {
     fn reject_conflicting_event(&mut self, event: &UsageEvent) {
         if let Some(saved) = self.verified.get_mut(&event.id) {
             saved.rejected = true;
+            saved.identity_conflict = true;
         } else if let Ok(at) = DateTime::parse_from_rfc3339(&event.timestamp) {
             self.verified.insert(
                 event.id,
@@ -501,6 +506,7 @@ impl RequestEvidenceCache {
                     at: at.timestamp_millis(),
                     request: RequestEvidence::default(),
                     rejected: true,
+                    identity_conflict: true,
                     version: 1,
                 },
             );
@@ -893,7 +899,7 @@ impl RequestEvidenceCache {
             {
                 continue;
             }
-            let Some(ResolvedTerminal { id, delayed_at: Some(at) }) = resolve(event)? else {
+            let Some(ResolvedTerminal { id, delayed_at: Some(at), .. }) = resolve(event)? else {
                 continue;
             };
             // 只取终态附近同一响应的证据，不把较早的请求加入其它计数的匹配范围。
@@ -1196,6 +1202,7 @@ impl RequestEvidenceCache {
             if let Some(saved) = self.verified.get_mut(&event.id) {
                 if !unknown_provider(&event.provider) && event.provider != saved.request.relay_id {
                     saved.rejected = true;
+                    saved.identity_conflict = true;
                 }
             }
             if self.captured_id_check_error.is_none()
@@ -1341,6 +1348,7 @@ impl RequestEvidenceCache {
             }
             let mut uncertain_competition = false;
             let mut paired_receipt = false;
+            let mut restored_terminal = false;
             let candidate = evidence.as_ref().and_then(|(key, at)| {
                 let entries = request_index.get(&key.counts_key())?;
                 let start = entries.partition_point(|(time, _)| {
@@ -1418,7 +1426,8 @@ impl RequestEvidenceCache {
                         later_request = true;
                     }
                 }
-                if later_request
+                let rejected = self.verified.get(&event.id).filter(|saved| saved.rejected);
+                if rejected.is_some() || later_request
                     || scope.is_some_and(|scope| scope.paired_only)
                         && !self.verified.contains_key(&event.id)
                 {
@@ -1442,7 +1451,30 @@ impl RequestEvidenceCache {
                     }
                     let resolve = scope?.resolve_terminal?;
                     match resolve(event) {
-                        Ok(Some(terminal)) if &*terminal.id == final_id => {}
+                        Ok(Some(terminal)) if &*terminal.id == final_id => {
+                            if let Some(saved) = rejected {
+                                // 重新核验旧拒绝需要仍在的网关回执和完整的原生终态。终态本身可先于计数入库。
+                                let observation = terminal.exact_observation?;
+                                if saved.identity_conflict || event.count_pending || terminal.delayed_at.is_some()
+                                    || saved.request.final_response_id.as_deref() != Some(final_id)
+                                    || saved.request.merge_observation(request).is_none()
+                                    || !current.contains(&request.id)
+                                    || !self.captured_complete.as_ref().is_some_and(|ids| ids.contains(&event.id))
+                                    || requests.iter().chain(&self.records).any(|other| {
+                                        other.id != request.id && other.final_response_id.as_deref() == Some(final_id)
+                                    })
+                                    || self.verified.iter().any(|(id, other)| {
+                                        *id != event.id && (other.request.id == request.id
+                                            || other.request.final_response_id.as_deref() == Some(final_id))
+                                            && (*id != observation || other.rejected
+                                                || request.merge_observation(&other.request).is_none())
+                                    })
+                                {
+                                    return None;
+                                }
+                                restored_terminal = true;
+                            }
+                        }
                         Ok(_) => return None,
                         Err(error) => {
                             self.captured_id_check_error =
@@ -1531,18 +1563,19 @@ impl RequestEvidenceCache {
                 if let Some(session) = &saved_session {
                     saved_key.session.clone_from(session);
                 }
-                if saved_session.is_none()
+                let contradicted = saved_session.is_none()
                     || evidence
                         .as_ref()
                         .is_none_or(|(key, at)| *key != saved_key || *at != saved.at)
-                    || blocked.contains(&saved.request.id)
-                    || !uncertain_competition
+                    || blocked.contains(&saved.request.id);
+                if contradicted || !uncertain_competition
                         && terminal_request != Some(saved.request.id.as_str())
                         && candidate.is_none_or(|(i, _)| {
                             requests[i].merge_observation(&saved.request).is_none()
                         })
                 {
                     saved.rejected = true;
+                    saved.identity_conflict |= contradicted;
                 } else if let Some((i, _)) = candidate
                     && let Some(std::borrow::Cow::Owned(merged)) =
                         saved.request.merge_observation(&requests[i])
@@ -1573,6 +1606,7 @@ impl RequestEvidenceCache {
             {
                 if let Some(saved) = self.verified.get_mut(&event.id) {
                     saved.rejected = true;
+                    saved.identity_conflict = true;
                 }
                 continue;
             }
@@ -1615,12 +1649,9 @@ impl RequestEvidenceCache {
                 direct_conflicts += 1;
                 continue;
             }
-            if self
-                .verified
-                .get(&event.id)
-                .is_some_and(|saved| saved.rejected)
-            {
-                continue;
+            if let Some(saved) = self.verified.get_mut(&event.id).filter(|saved| saved.rejected) {
+                if !restored_terminal || saved.identity_conflict { continue; }
+                saved.rejected = false;
             }
             if !self.verified.contains_key(&event.id)
                 && self
@@ -1642,6 +1673,7 @@ impl RequestEvidenceCache {
                         at: *at,
                         request: request.clone(),
                         rejected: false,
+                        identity_conflict: false,
                         version: 1,
                     },
                 );

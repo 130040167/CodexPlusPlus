@@ -1958,7 +1958,7 @@ fn indexed_context_inference_retains_rank_and_all_tied_suppliers() -> anyhow::Re
         })).unwrap()
     };
     let resolve = |event: &UsageEvent| {
-        Ok(event.terminal_response.clone().map(|id| ResolvedTerminal { id, delayed_at: None }))
+        Ok(event.terminal_response.clone().map(|id| ResolvedTerminal { id, delayed_at: None, exact_observation: None }))
     };
     let scope = AttributionScope {
         targets: 0..1, gateway_blocked: false, native_blocked: false,
@@ -2420,6 +2420,7 @@ fn request_routing_restores_legacy_aggregate_proof() {
             at,
             request: proof,
             rejected: false,
+            identity_conflict: false,
             version: 0,
         },
     );
@@ -2510,6 +2511,7 @@ fn aggregate_original_request_identity_blocks_upstream_only_event_matches() {
                 at,
                 request: record,
                 rejected: false,
+                identity_conflict: false,
                 version: 1,
             },
         );
@@ -2628,6 +2630,7 @@ fn legacy_proof_with_bare_event_restores_after_reopen() {
         at,
         request: record,
         rejected: false,
+        identity_conflict: false,
         version: 0,
     };
     let root = tempfile::tempdir().unwrap();
@@ -2676,6 +2679,7 @@ fn legacy_cpx_request_proof_keeps_its_original_v2_result() {
         at,
         request: record,
         rejected: false,
+        identity_conflict: false,
         version: 0,
     };
     let mut cache = RequestEvidenceCache::default();
@@ -2733,6 +2737,7 @@ fn legacy_cpx_request_proof_does_not_attribute_an_unknown_upstream_model() {
             at,
             request: record,
             rejected: false,
+            identity_conflict: false,
             version: 0,
         },
     );
