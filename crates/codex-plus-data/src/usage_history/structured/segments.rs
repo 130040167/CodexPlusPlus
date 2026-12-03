@@ -43,51 +43,39 @@ pub(super) fn referenced_prefixes(
         return BTreeMap::new();
     }
     // thread_id 指物理 rollout ID。只使用已扫描的本机会话，不从记录中读取任何路径。
-    let mut rollouts: HashMap<_, Option<&super::FileState>> = HashMap::new();
+    let mut rollouts: HashMap<_, Vec<&super::FileState>> = HashMap::new();
     for (path, state) in files {
         // 退役投影以空状态替换旧路径，它不是仍存在的 rollout 副本。
         if state.stamp.is_none() && state.session.is_empty() && state.events.is_empty() {
             continue;
         }
         if let Some(rollout) = rollout_id(path) {
-            rollouts
-                .entry(rollout)
-                .and_modify(|entry| {
-                    let base = |file: &super::FileState| {
-                        file.history_base.as_ref().map(|base| {
-                            (base.rollout, base.end_ordinal, base.end_offset)
-                        })
-                    };
-                    // 普通/压缩路径可同时登记；只合并完整观测和边界完全相同的计数来源。
-                    if entry.is_some_and(|previous| {
-                        !previous.identity_conflict
-                            && !state.identity_conflict
-                            && !previous.invalid_counts
-                            && !state.invalid_counts
-                            && !previous.rollout_out_of_order
-                            && !state.rollout_out_of_order
-                            && previous.issues == 0
-                            && state.issues == 0
-                            && previous.session == state.session
-                            && previous.continuation == state.continuation
-                            && base(previous) == base(state)
-                            && previous.rollout_extent == state.rollout_extent
-                            && previous.expired_count == state.expired_count
-                            && previous.events == state.events
-                    }) {
-                        return;
-                    }
-                    *entry = None;
-                })
-                .or_insert(Some(state));
+            rollouts.entry(rollout).or_default().push(state);
         }
     }
     fn count_before<'a>(
         mut base: &'a HistoryBase,
-        rollouts: &HashMap<uuid::Uuid, Option<&'a super::FileState>>,
+        rollouts: &HashMap<uuid::Uuid, Vec<&'a super::FileState>>,
     ) -> Option<PrefixCount> {
         loop {
-            let source = rollouts.get(&base.rollout)?.as_ref()?;
+            // 压缩归档可能比活动文件早；只有覆盖此次续接边界的副本才能提供基线。
+            let mut copies = rollouts.get(&base.rollout)?.iter().copied().filter(|copy| {
+                !copy.rollout_extent.is_some_and(|(_, last, bytes)| {
+                    last.saturating_add(1) < base.end_ordinal && bytes < base.end_offset
+                })
+            });
+            let source = copies.next()?;
+            let parent_key = |file: &super::FileState| file.history_base.as_ref()
+                .map(|parent| (parent.rollout, parent.end_ordinal, parent.end_offset));
+            if copies.any(|other| {
+                other.identity_conflict || other.invalid_counts || other.rollout_out_of_order
+                    || other.issues != 0 || other.session != source.session
+                    || other.continuation != source.continuation || parent_key(other) != parent_key(source)
+                    || other.rollout_extent != source.rollout_extent
+                    || other.expired_count != source.expired_count || other.events != source.events
+            }) {
+                return None;
+            }
             let (start, last, parsed_offset) = source.rollout_extent?;
             if source.identity_conflict
                 || source.invalid_counts

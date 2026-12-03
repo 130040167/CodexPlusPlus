@@ -2504,6 +2504,36 @@ fn context_only_fork_reconciles_within_budget_until_it_affects_parent_counts() -
 }
 
 #[test]
+fn continuation_uses_the_parent_copy_covering_its_cutoff() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = fs::canonicalize(dir.path())?;
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let live = root.join(format!("rollout-{PHYSICAL_PREFIX}.jsonl"));
+    let archive = live.with_extension("jsonl.zst");
+    let child_path = root.join("rollout-child.jsonl");
+    let prefix = format!("{}\n{}\n", header(PARENT, 0), count(1, 1, 1, true));
+    fs::write(&archive, zstd::encode_all(prefix.as_bytes(), 1)?)?;
+    let mut shorter = FileState::default();
+    assert!(shorter.read_with_budget(&archive, cutoff, &mut Budget::new(std::iter::empty()))?);
+    let longer = parse(&live, &[header(PARENT, 0), count(1, 1, 1, true), count(2, 2, 2, true)], cutoff);
+    let mut child_head = header(CHILD, 3);
+    child_head["payload"]["history_base"] = json!({"thread_id":PHYSICAL_PREFIX,
+        "end_ordinal_exclusive":3,"end_byte_offset":longer.offset});
+    let child = parse(&child_path, &[child_head, count(4, 3, 3, false)], cutoff);
+    let mut store = Store::open(Connection::open_in_memory()?)?;
+    for (path, state) in [(&archive,&shorter), (&live,&longer), (&child_path,&child)] {
+        let changes = store.prepare(new_source(path,state),cutoff,BTreeMap::new(),1 << 20)?;
+        store.publish(changes)?;
+    }
+    let (_, events) = read(&mut store.db, i64::MIN, i64::MAX);
+    let counted = events.iter().find(|event| event.session == CHILD).unwrap();
+    assert!(!counted.count_pending && !counted.count_uncertain);
+    assert_eq!(counted.delta.total_tokens, 110);
+    assert_eq!(events.len(), 3);
+    Ok(())
+}
+
+#[test]
 fn late_physical_prefix_repairs_only_affected_sources_and_preserves_reader_revision() {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
