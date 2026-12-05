@@ -347,25 +347,20 @@ fn local_midnight(time: DateTime<Local>) -> bool {
 
 pub(super) fn retract_attribution(
     db: &Connection,
-    sessions: Option<&str>,
+    sessions: &str,
 ) -> Result<BTreeSet<String>> {
     let mut changed_days = BTreeSet::new();
     let mut cursor = (0_i64, i64::MIN, [0_u8; 32]);
-    let selected = if sessions.is_some() {
-        "r.session_id IN (SELECT value FROM json_each(?4))"
-    } else {
-        "?4 IS NULL"
-    };
-    let mut select = db.prepare_cached(&format!(
+    let mut select = db.prepare_cached(
         "SELECT r.session_id, r.timestamp_ms, r.event_id, s.session, r.payload
          FROM token_resolved r INDEXED BY token_classified_time
          JOIN token_sessions s ON s.id = r.session_id
          WHERE json_type(CAST(r.payload AS TEXT), '$.classification_origin') = 'object'
-           AND {selected}
+           AND r.session_id IN (SELECT value FROM json_each(?4))
            AND r.day >= (SELECT precise_from FROM token_revision)
            AND (r.session_id, r.timestamp_ms, r.event_id) > (?1, ?2, ?3)
-         ORDER BY r.session_id, r.timestamp_ms, r.event_id LIMIT 128"
-    ))?;
+         ORDER BY r.session_id, r.timestamp_ms, r.event_id LIMIT 128",
+    )?;
     let mut write =
         db.prepare_cached("UPDATE token_resolved SET payload = ?2 WHERE event_id = ?1")?;
     loop {

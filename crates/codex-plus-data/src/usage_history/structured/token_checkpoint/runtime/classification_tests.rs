@@ -111,7 +111,7 @@ fn completed_historical_sweep_recovers_withdrawn_and_late_supplier_proofs() -> R
             "an unfinished header withdrew a historical proof");
     }
     drop(worker);
-    let mut worker = Runtime::new(storage, settings);
+    let mut worker = Runtime::new(storage.clone(), settings.clone());
     assert_eq!(inspect(&mut worker)?, initial_rows,
         "reopening with a pending header withdrew the proof");
     fs::write(&growing, format!("{header}\n"))?;
@@ -121,12 +121,20 @@ fn completed_historical_sweep_recovers_withdrawn_and_late_supplier_proofs() -> R
     let coverage = super::super::store::Coverage {
         pending_sources: 1, issues: 0, maintenance_blocked: false,
     };
-    // Simulate a scan temporarily losing the scope of its old sources.
-    let store = worker.store.as_mut().unwrap();
-    store.record_coverage(coverage, true)?;
-    let payload: Vec<u8> = store.db.query_row("SELECT payload FROM token_resolved", [], |row| row.get(0))?;
-    assert!(serde_json::from_slice::<Value>(&payload)?["provider_source"].is_null());
-    assert_eq!(inspect(&mut worker)?, initial_rows, "accepted proof must recover after scope restoration");
+    // An unreadable, unrelated source should affect coverage, not prior evidence.
+    let unrelated = home.join("sessions/rollout-unscoped.jsonl");
+    fs::write(&unrelated, b"{invalid envelope}\n")?;
+    assert_eq!(inspect(&mut worker)?, initial_rows);
+    let state = worker.store.as_ref().unwrap().db.query_row(
+        "SELECT issues, EXISTS(SELECT 1 FROM token_attribution_coverage) FROM token_coverage",
+        [], |row| Ok((row.get::<_, usize>(0)?, row.get::<_, bool>(1)?)),
+    )?;
+    assert_eq!(state, (1, false));
+    drop(worker);
+    let mut worker = Runtime::new(storage, settings);
+    assert_eq!(inspect(&mut worker)?, initial_rows, "an unknown source must not erase accepted evidence after reopen");
+    fs::remove_file(unrelated)?;
+    assert_eq!(inspect(&mut worker)?, initial_rows);
 
     let late = fixture(2)?;
     worker.evidence.provider_cache.capture_proxy(&[late])?;
@@ -147,6 +155,7 @@ fn completed_historical_sweep_recovers_withdrawn_and_late_supplier_proofs() -> R
         coverage,
         &std::collections::BTreeSet::from([blocked_source]),
         &Default::default(),
+        true,
     )?;
     worker.classify_retained(
         &home,
@@ -165,10 +174,11 @@ fn completed_historical_sweep_recovers_withdrawn_and_late_supplier_proofs() -> R
     assert!(serde_json::from_slice::<Value>(&payload)?["provider_source"].is_null());
     assert_eq!(inspect(&mut worker)?, recovered, "cleared count gap must restore the proof");
 
+    let session = initial.thread_id.clone();
     let mut conflict = initial;
     conflict.relay_id = "conflicting-supplier".into();
     worker.evidence.provider_cache.capture_proxy(&[conflict])?;
-    worker.store.as_mut().unwrap().record_coverage(coverage, true)?;
+    worker.store.as_mut().unwrap().classification_rechecks.insert(session);
     let withdrawn = inspect(&mut worker)?;
     assert!(withdrawn[0]["provider_source"].is_null(), "real supplier conflict must remain withdrawn");
     assert_eq!(withdrawn[0]["delta"], initial_rows[0]["delta"]);
@@ -243,7 +253,7 @@ fn historical_partial_terminal_preserves_independently_verified_exact_usage() ->
     worker.evidence.provider_cache.capture_proxy(std::slice::from_ref(&request))?;
     worker.evidence.provider_cache.save(&HashMap::from([(original.id, VerifiedAttribution {
         key: request.keys().into_iter().find(|key| key.model.is_empty()).unwrap(),
-        at: at.timestamp_millis(), request, rejected: false, identity_conflict: false, version: 1,
+        at: at.timestamp_millis(), request, rejected: false, ambiguity_rejected: false, version: 1,
     })]), &BTreeMap::new())?;
     drop(worker);
 

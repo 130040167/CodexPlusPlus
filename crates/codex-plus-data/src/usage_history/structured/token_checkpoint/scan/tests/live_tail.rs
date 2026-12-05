@@ -343,8 +343,9 @@ fn legacy_prefix_attribution_follows_only_the_linked_sessions() -> anyhow::Resul
         );
         let expected = match case {
             "tools-only" | "same-session" | "history-base" | "replaced-during-probe" => both,
-            "missing" => BTreeSet::from([SECOND.to_owned()]),
-            "replaced" | "unknown-header" | "partial-line" => BTreeSet::new(),
+            "missing" | "replaced" | "unknown-header" | "partial-line" => {
+                BTreeSet::from([SECOND.to_owned()])
+            }
             _ => unreachable!("{case}"),
         };
         let actual = exact_sessions(&mut store)?;
@@ -356,7 +357,7 @@ fn legacy_prefix_attribution_follows_only_the_linked_sessions() -> anyhow::Resul
             fs::write(&source, format!("{}{}", padding.repeat(385), rollout(SECOND)))?;
             let report = scan.round(&mut store, &root, cutoff, &names, LIMIT);
             assert!(!report.complete);
-            assert!(exact_sessions(&mut store)?.is_empty());
+            assert_eq!(exact_sessions(&mut store)?, BTreeSet::from([SECOND.to_owned()]));
         }
         if case == "partial-line" {
             assert!((0..16).any(|_| {
@@ -366,7 +367,7 @@ fn legacy_prefix_attribution_follows_only_the_linked_sessions() -> anyhow::Resul
             }));
             let waiting = scan.round(&mut store, &root, cutoff, &names, LIMIT);
             assert!(!waiting.complete && waiting.errors.is_empty());
-            assert!(exact_sessions(&mut store)?.is_empty());
+            assert_eq!(exact_sessions(&mut store)?, BTreeSet::from([SECOND.to_owned()]));
         }
         if matches!(case, "same-session" | "history-base") {
             assert!((0..16).any(|_| {

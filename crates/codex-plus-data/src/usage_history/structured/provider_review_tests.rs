@@ -111,7 +111,7 @@ fn rejected_delayed_counter_requires_its_own_live_receipt_to_recover() -> anyhow
     request.final_response_evidence = Some("final-response-v1".into());
     request.final_response_id = Some("response-a".into());
     let terminal_id = [9; 32];
-    for case in ["valid", "consumed", "different-response", "withdrawn", "no-live-receipt", "conflict", "partial"] {
+    for case in ["valid", "consumed", "different-response", "withdrawn", "no-live-receipt", "conflict", "partial", "legacy-no-reason"] {
         let dir = tempfile::tempdir()?;
         let mut disk = provider_cache::ProviderCache::default();
         disk.open(dir.path(), cutoff)?;
@@ -128,8 +128,10 @@ fn rejected_delayed_counter_requires_its_own_live_receipt_to_recover() -> anyhow
         attribute(&mut cache, &mut [original.clone()]);
         let mut saved = cache.verified[&original.id].clone();
         saved.rejected = true;
+        saved.ambiguity_rejected = case != "legacy-no-reason";
         let mut terminal = saved.clone();
         terminal.rejected = false;
+        terminal.ambiguity_rejected = false;
         terminal.at = at - 40_312;
         cache.verified.insert(original.id, saved);
         cache.verified.insert(terminal_id, terminal.clone());
@@ -140,6 +142,13 @@ fn rejected_delayed_counter_requires_its_own_live_receipt_to_recover() -> anyhow
             attribute(&mut cache, &mut [conflict]);
         }
         disk.save(&cache.verified, &BTreeMap::new())?;
+        if case == "legacy-no-reason" {
+            let db = rusqlite::Connection::open(provider_cache::database_path(dir.path())?)?;
+            let legacy: String = db.query_row(
+                "SELECT data FROM verified_requests WHERE id=?1", [original.id.as_slice()], |row| row.get(0),
+            )?;
+            assert!(serde_json::from_str::<Value>(&legacy)?.get("ambiguity_rejected").is_none());
+        }
         let mut cache = RequestEvidenceCache::default();
         cache.restore_verified(disk.load_verified(cutoff)?);
         let resolve = |_: &UsageEvent| Ok(Some(ResolvedTerminal {
@@ -1022,7 +1031,7 @@ fn rotated_legacy_verified_zero_is_reused_only_by_its_original_event() {
         at,
         request: legacy.clone(),
         rejected: false,
-        identity_conflict: false,
+        ambiguity_rejected: false,
         version: 1,
     };
     disk.capture_proxy(std::slice::from_ref(&legacy)).unwrap();

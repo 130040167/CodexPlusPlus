@@ -702,7 +702,6 @@ mod tests {
                 crate::usage_history::structured::token_checkpoint::store::Coverage {
                     pending_sources: 1, issues: 0, maintenance_blocked: false,
                 },
-                false,
             )
             .unwrap();
         let (first, schedule) = Store::read_response_with_archive(

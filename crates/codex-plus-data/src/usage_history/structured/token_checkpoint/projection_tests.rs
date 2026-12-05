@@ -715,7 +715,6 @@ fn long_continuation_appends_within_budget_after_reopen_and_refuses_a_child() ->
             issues: 0,
             maintenance_blocked: false,
         },
-        false,
     )?;
     let old = read(&mut store.db, i64::MIN, i64::MAX)
         .1
@@ -842,7 +841,6 @@ fn reprojected_request_proofs_follow_competing_counts_and_receipt_corrections() 
             issues: 0,
             maintenance_blocked: false,
         },
-        false,
     )?;
     assert!(
         store
@@ -2002,7 +2000,6 @@ fn late_receipt_repairs_a_sealed_counter_and_competition_revokes_only_its_cache(
                         issues: 0,
                         maintenance_blocked: false,
                     },
-                    false,
                 )
                 .unwrap();
             assert!(
@@ -2471,7 +2468,6 @@ fn context_only_fork_reconciles_within_budget_until_it_affects_parent_counts() -
             issues: 0,
             maintenance_blocked: false,
         },
-        false,
     )?;
     assert!(
         store
@@ -4295,7 +4291,7 @@ fn new_parent_continuation_retains_a_forks_verified_requests() -> anyhow::Result
         let prepared = store.prepare(new_source(path, &state), cutoff, BTreeMap::new(), 1 << 20)?;
         store.publish(prepared)?;
         if owner == CHILD {
-            store.record_coverage(Coverage {pending_sources: 0, issues: 0, maintenance_blocked: false}, false)?;
+            store.record_coverage(Coverage {pending_sources: 0, issues: 0, maintenance_blocked: false})?;
             assert!(store.reclassify_session(CHILD, 1 << 20, &BTreeSet::new(), |events, _| {
                 assert_eq!(events.len(), 1);
                 events[0].provider = "verified-relay".into();
@@ -4337,7 +4333,6 @@ fn new_continuation_keeps_unaffected_supplier_inference() -> anyhow::Result<()> 
             issues: 0,
             maintenance_blocked: false,
         },
-        false,
     )?;
     store
         .reclassify_session(PARENT, 1 << 20, &BTreeSet::new(), |events, _| {
@@ -4414,7 +4409,7 @@ fn new_continuation_keeps_unaffected_supplier_inference() -> anyhow::Result<()> 
 }
 
 #[test]
-fn newly_unidentified_source_withdraws_published_classifications_with_their_days() {
+fn newly_unidentified_source_leaves_published_classifications_with_their_days() {
     use super::scan::Scan;
 
     let dir = tempfile::tempdir().unwrap();
@@ -4442,34 +4437,17 @@ fn newly_unidentified_source_withdraws_published_classifications_with_their_days
         .unwrap()
         .unwrap();
     fs::write(sessions.join("rollout-unidentified.jsonl.zst"), b"unread").unwrap();
-    store
-        .db
-        .execute_batch(
-            "CREATE TRIGGER fail_day BEFORE UPDATE ON token_days
-        BEGIN SELECT RAISE(ABORT,'failed day write'); END;",
-        )
-        .unwrap();
-    let failed = scan.round(&mut store, &root, cutoff, &BTreeMap::new(), 8192);
-    assert!(
-        failed
-            .maintenance_error
-            .unwrap()
-            .to_string()
-            .contains("failed day write")
-    );
-    let (after_failed, kept) = read(&mut store.db, i64::MIN, i64::MAX);
-    assert_eq!(after_failed, revision);
-    assert_eq!(kept[0].provider, "relay-proof");
-    store.db.execute_batch("DROP TRIGGER fail_day").unwrap();
     let report = scan.round(&mut store, &root, cutoff, &BTreeMap::new(), 8192);
     assert_eq!((report.pending_sources, report.issues), (0, 1));
-    let (next, restored) = read(&mut store.db, i64::MIN, i64::MAX);
-    assert!(next > revision);
-    assert_eq!(restored[0].id, native.id);
-    assert_eq!(restored[0].provider, native.provider);
-    assert_eq!(restored[0].provider_source, native.provider_source);
-    assert_eq!(restored[0].model, native.model);
-    assert_eq!(restored[0].delta.value(), native.delta.value());
+    assert!(!report.can_classify);
+    let (next, kept) = read(&mut store.db, i64::MIN, i64::MAX);
+    assert_eq!(next, revision);
+    assert_eq!(kept[0].id, native.id);
+    assert_eq!(kept[0].provider, "relay-proof");
+    assert_eq!(kept[0].model, "final-model");
+    assert_eq!(kept[0].delta, native.delta);
+    assert_eq!(kept[0].last, native.last);
+    assert_eq!(kept[0].total, native.total);
     drop(store);
     let mut store = Store::open(Connection::open(&db).unwrap()).unwrap();
     let report = Scan::default().round(&mut store, &root, cutoff, &BTreeMap::new(), 8192);
@@ -4480,8 +4458,8 @@ fn newly_unidentified_source_withdraws_published_classifications_with_their_days
     let day = &view.days[0];
     assert_eq!(day["recordCount"], 1);
     assert_eq!(day["usage"]["totalTokens"], 110);
-    assert_ne!(day["breakdowns"][0]["provider"], "relay-proof");
-    assert!(day["breakdowns"][0].get("classificationEvidence").is_none());
+    assert_eq!(day["breakdowns"][0]["provider"], "relay-proof");
+    assert_eq!(day["breakdowns"][0]["classificationEvidence"], "request-log-exact");
 }
 
 #[test]

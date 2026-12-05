@@ -125,6 +125,7 @@ impl Scan {
     ) -> Report {
         let maintenance_error = self.maintain(store, cutoff).err();
         let mut errors = Vec::new();
+        let mut affected = BTreeSet::new();
         let mut budget = Budget::new(std::iter::empty());
         let batch_bytes = budget.read_left;
         let mut finish_appends = false;
@@ -367,7 +368,7 @@ impl Scan {
                         if blocked_retirement {
                             if !self.missing.is_empty() || self.more_missing {
                                 self.unknown_count_scope = true;
-                                self.scoped_count_gaps.clear();
+                                affected.extend(self.missing.iter().map(|(path, _)| path.clone()));
                             }
                             self.missing.clear();
                             self.more_missing = false;
@@ -390,12 +391,14 @@ impl Scan {
                                 ) {
                                     self.issues += 1;
                                     self.unknown_count_scope = true;
+                                    affected.insert(source.clone());
                                     errors.push((source, error));
                                 }
                             }
                             Err(error) => {
                                 self.issues += 1;
                                 self.unknown_count_scope = true;
+                                affected.insert(source.clone());
                                 errors.push((source, error.into()));
                             }
                         }
@@ -561,6 +564,7 @@ impl Scan {
                     } else if reader.has_count_gap() {
                         self.issues += 1;
                         self.unknown_count_scope = true;
+                        affected.insert(reader.source);
                     } else if reader.source.starts_with(&sessions_dir)
                         && reader.source.extension().is_some_and(|ext| ext == "jsonl")
                         && let Some(stamp) = reader.state.stamp
@@ -601,7 +605,10 @@ impl Scan {
                 }
                 Err(error) => {
                     self.issues += 1;
-                    self.unknown_count_scope |= !reader.can_retry_write();
+                    if !reader.can_retry_write() {
+                        self.unknown_count_scope = true;
+                        affected.insert(reader.source.clone());
+                    }
                     errors.push((reader.source.clone(), error));
                     if revisit && reader.can_retry_write() {
                         self.revisiting = Some(reader);
@@ -638,11 +645,12 @@ impl Scan {
             .filter(|reader| reader.retrying_closed_append())
             .count();
         // 盘点之后，路径也可能被替换。旧前缀只对同一份已提交内容限定会话范围。
-        let mut affected = self.scoped_count_gaps.clone();
+        affected.extend(self.scoped_count_gaps.iter().cloned());
         let mut rechecking = BTreeSet::new();
         let mut covered = 0;
         // 已登记的完整旧路径只影响其关联会话；未知的新来源仍会阻止归类。
         for (path, revision) in &self.missing {
+            affected.insert(path.clone());
             match store.checkpoint(path) {
                 Ok(Some((saved_revision, state))) if saved_revision == *revision
                     && !state.session.is_empty()
@@ -652,7 +660,6 @@ impl Scan {
                     && state.stamp.is_some_and(|(size, modified, identity)|
                         size == state.offset && modified.is_some() && identity.is_some()) =>
                 {
-                    affected.insert(path.clone());
                     covered += 1;
                 }
                 Ok(_) => {}
@@ -674,7 +681,12 @@ impl Scan {
                         covered += 1;
                         if affects_counts { rechecking.insert(path.clone()); }
                     }
-                    Ok(_) => { self.legacy_prefixes.remove(path); }
+                    Ok(current) => {
+                        self.legacy_prefixes.remove(path);
+                        if current.2 != stamp.2 || current.0 <= stamp.0 {
+                            affected.insert(path.clone());
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         self.legacy_prefixes.remove(path);
                     }
@@ -694,13 +706,19 @@ impl Scan {
                 rechecking.insert(path.clone());
             } else if !line.uncommitted_first_line {
                 unscoped_line = true;
+                affected.insert(path.clone());
             }
             // 首行尚未提交的文件仍计入 pending，只允许独立回执参与新归属。
         }
-        let unknown = self.unknown_count_scope || unscoped_missing || unscoped_line
-            || self.active.iter().chain(&self.revisiting).chain(&self.deferred)
-                .any(|reader| reader.replacing || reader.state.issues != 0
-                    || reader.state.invalid_counts || reader.state.identity_conflict);
+        let mut unknown = self.unknown_count_scope || unscoped_missing || unscoped_line;
+        for reader in self.active.iter().chain(&self.revisiting).chain(&self.deferred) {
+            if reader.replacing || reader.state.issues != 0
+                || reader.state.invalid_counts || reader.state.identity_conflict
+            {
+                unknown = true;
+                affected.insert(reader.source.clone());
+            }
+        }
         let can_publish_scope = !unknown && issues == self.scoped_count_gaps.len();
         // A queued source is not a conflict. Until it is read, new exact matches
         // require an independent response identity, not just matching counts.
@@ -712,10 +730,8 @@ impl Scan {
         let recorded = if write_blocked {
             // 写入失败不是来源冲突，不发布据此推导的撤回。
             Ok(())
-        } else if can_publish_scope {
-            store.record_scoped_coverage(coverage, &affected, &rechecking)
         } else {
-            store.record_coverage(coverage, unknown)
+            store.record_scoped_coverage(coverage, &affected, &rechecking, can_publish_scope)
         };
         let coverage_error = recorded.err();
         issues += usize::from(coverage_error.is_some());

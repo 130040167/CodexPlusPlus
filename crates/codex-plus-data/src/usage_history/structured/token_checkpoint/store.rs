@@ -248,28 +248,12 @@ impl Store {
         })
     }
 
-    pub(super) fn record_coverage(
-        &mut self,
-        coverage: Coverage,
-        unknown_count_scope: bool,
-    ) -> Result<()> {
-        let tx = self.db.transaction()?;
-        let mut rechecks = Self::unblocked_sessions(&tx, "[]")?;
-        if unknown_count_scope {
-            rechecks.extend(projection::retract_attribution(&tx, None)?);
-        }
-        tx.execute("DELETE FROM token_attribution_coverage", [])?;
-        Self::write_coverage(&tx, coverage)?;
-        tx.commit()?;
-        self.classification_rechecks.extend(rechecks);
-        Ok(())
-    }
-
     pub(super) fn record_scoped_coverage(
         &mut self,
         coverage: Coverage,
         invalidated_sources: &BTreeSet<PathBuf>,
         rechecking_sources: &BTreeSet<PathBuf>,
+        publish_scope: bool,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
         let affected_sessions = |sources: &BTreeSet<PathBuf>| -> Result<String> {
@@ -279,12 +263,12 @@ impl Store {
             let mut lookup = tx.prepare_cached("SELECT id FROM token_sources WHERE source=?1")?;
             let sources = sources
                 .iter()
-                .map(|path| lookup.query_row([encode_path(path)], |row| row.get::<_, i64>(0)))
+                .map(|path| lookup.query_row([encode_path(path)], |row| row.get::<_, i64>(0)).optional())
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             // Both physical rollout aliases and canonical sessions participate in the closure.
             Ok(tx.query_row(
                 "WITH RECURSIVE component(id,link) AS (
-                    SELECT value,NULL FROM json_each(?1)
+                    SELECT value,NULL FROM json_each(?1) WHERE value IS NOT NULL
                     UNION SELECT NULL,l.link FROM component c JOIN token_source_links l ON l.source_id=c.id
                     UNION SELECT l.source_id,NULL FROM component c JOIN token_source_links l ON l.link=c.link
                  )
@@ -297,24 +281,37 @@ impl Store {
         let mut rechecks = if invalidated_sources.is_empty() {
             BTreeSet::new()
         } else {
-            projection::retract_attribution(&tx, Some(&affected_sessions(invalidated_sources)?))?
+            projection::retract_attribution(&tx, &affected_sessions(invalidated_sources)?)?
         };
         // 对未变更的旧前缀暂停新归属；只有回读实际改变计数或竞争关系时才撤回旧证明。
         let blocked = invalidated_sources.union(rechecking_sources).cloned().collect();
         let blocked = affected_sessions(&blocked)?;
-        rechecks.extend(Self::unblocked_sessions(&tx, &blocked)?);
-        tx.execute(
-            "INSERT INTO token_attribution_coverage
-             SELECT 1,revision,?1 FROM token_revision WHERE singleton=1
-             ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,
-                blocked_sessions=excluded.blocked_sessions
-             WHERE (revision,blocked_sessions) != (excluded.revision,excluded.blocked_sessions)",
-            [blocked],
-        )?;
+        rechecks.extend(Self::unblocked_sessions(
+            &tx,
+            if publish_scope { &blocked } else { "[]" },
+        )?);
+        if publish_scope {
+            tx.execute(
+                "INSERT INTO token_attribution_coverage
+                 SELECT 1,revision,?1 FROM token_revision WHERE singleton=1
+                 ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,
+                    blocked_sessions=excluded.blocked_sessions
+                 WHERE (revision,blocked_sessions) != (excluded.revision,excluded.blocked_sessions)",
+                [blocked],
+            )?;
+        } else {
+            // 未知来源只让覆盖状态变成待确认，不能撤回其他来源已提交的证据。
+            tx.execute("DELETE FROM token_attribution_coverage", [])?;
+        }
         Self::write_coverage(&tx, coverage)?;
         tx.commit()?;
         self.classification_rechecks.extend(rechecks);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_coverage(&mut self, coverage: Coverage) -> Result<()> {
+        self.record_scoped_coverage(coverage, &BTreeSet::new(), &BTreeSet::new(), false)
     }
 
     fn unblocked_sessions(tx: &Connection, blocked: &str) -> Result<BTreeSet<String>> {

@@ -193,7 +193,7 @@ mod tests {
             }
             store.record_coverage(Coverage {
                 pending_sources: 0, issues: 0, maintenance_blocked: false,
-            }, false)?;
+            })?;
             assert!(store.reclassify_session(SESSION, limit, &BTreeSet::new(), |events, _| {
                 for event in events {
                     event.provider = "supplier-a".into();
@@ -248,7 +248,7 @@ mod tests {
 
             store.record_coverage(Coverage {
                 pending_sources: 0, issues: 0, maintenance_blocked: false,
-            }, false)?;
+            })?;
             assert!(store.reclassify_session(SESSION, limit, &BTreeSet::new(), |events, _| {
                 assert!(events.iter().all(|event| event.provider == "custom"));
                 for event in events {
