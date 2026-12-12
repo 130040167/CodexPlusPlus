@@ -15108,9 +15108,8 @@
     return { location, history };
   }
 
-  // 原生页面匹配不区分大小写，侧栏的插件目的地却只接管小写 /plugins。
-  // 使用大小写别名保留原生工作区与历史，不污染「插件」入口的最近访问项。
-  const codexPlusPagePath = "/Plugins";
+  // 新外壳按小写路径启用侧栏开关。尾斜杠区分功能页与原生「插件」入口。
+  const codexPlusPagePath = "/plugins/";
 
   function codexPlusPageRoute(location) {
     return location?.pathname === codexPlusPagePath
