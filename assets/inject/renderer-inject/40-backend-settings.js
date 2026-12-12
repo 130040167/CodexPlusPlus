@@ -3414,8 +3414,8 @@
     return { location, history };
   }
 
-  // 新外壳按小写路径启用侧栏开关。尾斜杠区分功能页与原生「插件」入口。
-  const codexPlusPagePath = "/plugins/";
+  // 借用首页工作区，靠查询参数区分功能页；插件路径会让宿主把原会话记到「插件」入口。
+  const codexPlusPagePath = "/";
 
   function codexPlusPageRoute(location) {
     return location?.pathname === codexPlusPagePath

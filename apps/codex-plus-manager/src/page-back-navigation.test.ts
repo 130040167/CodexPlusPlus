@@ -327,16 +327,17 @@ test("the active native memory route is the single source of truth for pages", (
   };
   for (const entry of ["home", "tasks", "extensions", "ext:example"]) {
     assert.equal(vm.runInContext(`navigateCodexPlusPage(${JSON.stringify(entry)})`, context), true);
-    assert.deepEqual({ ...messages.at(-1) }, { type: "navigate-to-route", path: `/plugins/?codexPlusPage=${encodeURIComponent(entry)}` });
+    assert.deepEqual({ ...messages.at(-1) }, { type: "navigate-to-route", path: `/?codexPlusPage=${encodeURIComponent(entry)}` });
     commit(messages.at(-1)!.path!);
     assert.equal(currentEntry(), entry);
     assert.equal(vm.runInContext(`navigateCodexPlusPage(${JSON.stringify(entry)})`, context), false);
   }
   for (const [path, entry] of [
-    ["/plugins/?codexPlusPage=tasks", "tasks"],
+    ["/?codexPlusPage=tasks", "tasks"],
     ["/projects", null],
-    ["/plugins/?codexPlusPage=home", "home"],
-    ["/plugins/", null],
+    ["/?codexPlusPage=home", "home"],
+    ["/", null],
+    ["/plugins/?codexPlusPage=home", null],
     ["/plugins?codexPlusPage=home", null],
     ["/plugins", null],
   ] as const) {
@@ -345,11 +346,11 @@ test("the active native memory route is the single source of truth for pages", (
   }
   commit("/projects");
   const project = location;
-  commit("/plugins/?codexPlusPage=tasks");
+  commit("/?codexPlusPage=tasks");
   const tasks = location;
   commit("/settings/general-settings");
   const settings = location;
-  commit("/plugins/?codexPlusPage=extensions");
+  commit("/?codexPlusPage=extensions");
   active.history = { entries: [project, tasks, settings, location], index: 3 };
   const destination = {};
   history.visit({ target: destination, resume: true }, () => {});
@@ -362,7 +363,7 @@ test("the active native memory route is the single source of truth for pages", (
   ]);
   assert.equal(active.history.index, 3);
   assert.equal(active.history.entries[2], settings);
-  commit("/plugins/?codexPlusPage=tasks");
+  commit("/?codexPlusPage=tasks");
   vm.runInContext("returnFromCodexPlusPage()", context);
   assert.equal(messages.at(-1)?.type, "navigate-back");
   assert.equal(currentEntry(), "tasks", "原生历史提交前不直接拆页");
